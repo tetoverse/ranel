@@ -97,5 +97,6 @@ pub fn emit_and_exit(
     }
 
     crate::inspect::emit_report();
+    crate::fb::emit_screenshot_if_enabled();
     exit_qemu(qemu_code);
 }
