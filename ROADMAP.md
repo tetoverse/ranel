@@ -64,10 +64,10 @@ Expand syscall and VFS coverage so unmodified static Linux tooling runs out of t
 - [x] **File-Backed `mmap`:** Support `mmap` with valid `fd` and page-aligned `offset` (`MAP_PRIVATE` / read-only mappings) bounded by `--ram`.
 - [x] **Polling & Event Readiness:** `poll`/`ppoll`, `eventfd`/`eventfd2`, `epoll_create1`, `epoll_ctl`, `epoll_wait`/`epoll_pwait`.
 - [x] **Signal Delivery:** Per-task signal dispositions and masks (`rt_sigaction`, `rt_sigprocmask`), `kill`/`tgkill`, Ring 3 `UserSignalFrame` stack delivery, and `rt_sigreturn`.
-- [ ] **Verified Runtime Targets:**
-  - Static BusyBox (`sh`, `ls`, `cat`, `grep`, `awk`) running inside `ranel`.
-  - Static Go CLI binary compiled with `CGO_ENABLED=0 GOOS=linux GOARCH=amd64`.
-  - Embedded scripting / Wasm runtimes (Lua, QuickJS, MicroPython, Wasmtime/Wasmi) packaged as `ranel` guests for executing untrusted Python/JS/Wasm snippets in milliseconds.
+- **Verified Runtime Targets:**
+  - [x] Static BusyBox (`sh`, `ls`, `cat`, `grep`, `awk`) running inside `ranel` (verified with BusyBox 1.35.0 `x86_64-linux-musl`).
+  - [x] Embedded scripting / Wasm runtime: pure-Rust `wasmi` WebAssembly interpreter packaged as `guests/wasm-runner` (`ranel wasm-demo`) executing `.wat`/`.wasm` modules under `--policy strict --no-rwx`.
+  - [ ] Static Go CLI binary compiled with `CGO_ENABLED=0 GOOS=linux GOARCH=amd64` (deferred to Phase 10: standard Go runtime requires `clone`/`futex` multi-threading at startup).
 
 ## Phase 7: Windows Console `.exe` Support (PE32+ Loader & Minimal Win32 Shim) [Completed]
 
