@@ -22,7 +22,8 @@ use crate::usermode::{USER_STACK_SIZE, USER_STACK_TOP};
 
 pub const WIN32_SYSCALL_BASE: u64 = 0x10000;
 pub const WIN32_SHIM_BASE: u64 = 0x0000_0000_0800_0000;
-pub const WIN32_SHIM_PAGES: usize = 4; // 1024 slots x 16 bytes
+pub const WIN32_SHIM_PAGES: usize = 5; // 1024 slots + page 4 DispatchMessage trampoline
+pub const WIN32_DISPATCH_STUB_ADDR: u64 = WIN32_SHIM_BASE + 4 * 4096;
 pub const WIN32_TEB_BASE: u64 = 0x0000_0000_0801_0000;
 pub const WIN32_CMDLINE_BASE: u64 = 0x0000_0000_0802_0000;
 pub const WIN32_CMDLINE_W_BASE: u64 = 0x0000_0000_0802_1000;
@@ -33,6 +34,7 @@ const WIN32_HANDLE_OFFSET: u64 = 0x100;
 const INVALID_HANDLE_VALUE: i64 = -1;
 const FAKE_PROCESS_HEAP: u64 = 0x0000_0000_5000_0000;
 pub const WIN32_UNSUPPORTED_ID: u32 = 511;
+pub const WIN32_DISPATCH_STUB_ID: u32 = 1024;
 const DYNAMIC_STUB_START: u32 = 512;
 const DYNAMIC_STUB_MAX: u32 = 1024;
 
@@ -66,7 +68,11 @@ pub fn reset_runtime() {
 }
 
 pub fn shim_addr_for_id(id: u32) -> u64 {
-    WIN32_SHIM_BASE + (id as u64) * 16
+    if id == WIN32_DISPATCH_STUB_ID {
+        WIN32_DISPATCH_STUB_ADDR
+    } else {
+        WIN32_SHIM_BASE + (id as u64) * 16
+    }
 }
 
 pub fn resolve_import(dll_name: &str, func_name: &str) -> u32 {
@@ -288,6 +294,46 @@ pub fn resolve_import(dll_name: &str, func_name: &str) -> u32 {
         match func_name {
             "MessageBoxA" => 200,
             "MessageBoxW" => 201,
+            "RegisterClassA" | "RegisterClassExA" => 202,
+            "RegisterClassW" | "RegisterClassExW" => 203,
+            "CreateWindowExA" => 204,
+            "CreateWindowExW" => 205,
+            "ShowWindow" => 206,
+            "UpdateWindow" => 207,
+            "DestroyWindow" => 208,
+            "GetMessageA" | "GetMessageW" => 209,
+            "PeekMessageA" | "PeekMessageW" => 210,
+            "TranslateMessage" => 211,
+            "DispatchMessageA" | "DispatchMessageW" => WIN32_DISPATCH_STUB_ID,
+            "DefWindowProcA" | "DefWindowProcW" => 212,
+            "PostQuitMessage" => 213,
+            "InvalidateRect" => 214,
+            "GetClientRect" => 215,
+            "BeginPaint" => 216,
+            "EndPaint" => 217,
+            "FillRect" => 218,
+            "DrawTextA" => 219,
+            "DrawTextW" => 220,
+            "GetDC" => 221,
+            "ReleaseDC" => 222,
+            "LoadCursorA" | "LoadCursorW" | "LoadIconA" | "LoadIconW" => 223,
+            _ => WIN32_UNSUPPORTED_ID,
+        }
+    } else if dll.starts_with("gdi32") {
+        match func_name {
+            "CreateSolidBrush" => 230,
+            "SelectObject" => 231,
+            "DeleteObject" => 232,
+            "SetTextColor" => 233,
+            "SetBkColor" => 234,
+            "SetBkMode" => 235,
+            "TextOutA" => 236,
+            "TextOutW" => 237,
+            "SetPixel" => 238,
+            "Rectangle" => 239,
+            "MoveToEx" => 240,
+            "LineTo" => 241,
+            "GetStockObject" => 242,
             _ => WIN32_UNSUPPORTED_ID,
         }
     } else {
@@ -353,7 +399,7 @@ pub fn setup_runtime(
 ) -> Result<usize, &'static str> {
     IMAGE_BASE.store(image_base, Ordering::Relaxed);
 
-    // 1. Executable Ring 3 trampoline pages (1024 slots x 16 bytes)
+    // 1. Executable Ring 3 trampoline pages (pages 0..3 = 1024 stubs, page 4 = DispatchMessage)
     let shim_flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
     for page_idx in 0..WIN32_SHIM_PAGES {
         let shim_virt = map_win32_page(
@@ -363,32 +409,72 @@ pub fn setup_runtime(
             WIN32_SHIM_BASE + (page_idx as u64) * 4096,
             shim_flags,
         )?;
-        for slot_in_page in 0..256u32 {
-            let id = (page_idx as u32) * 256 + slot_in_page;
-            let syscall_nr = (WIN32_SYSCALL_BASE as u32 + id).to_le_bytes();
-            let stub: [u8; 16] = [
-                0x49,
-                0x89,
-                0xCA, // mov r10, rcx
-                0xB8,
-                syscall_nr[0],
-                syscall_nr[1],
-                syscall_nr[2],
-                syscall_nr[3], // mov eax, WIN32_SYSCALL_BASE + id
-                0x0F,
-                0x05, // syscall
-                0xC3, // ret
-                0x90,
-                0x90,
-                0x90,
-                0x90,
-                0x90,
+        if page_idx < 4 {
+            for slot_in_page in 0..256u32 {
+                let id = (page_idx as u32) * 256 + slot_in_page;
+                let syscall_nr = (WIN32_SYSCALL_BASE as u32 + id).to_le_bytes();
+                let stub: [u8; 16] = [
+                    0x49,
+                    0x89,
+                    0xCA, // mov r10, rcx
+                    0xB8,
+                    syscall_nr[0],
+                    syscall_nr[1],
+                    syscall_nr[2],
+                    syscall_nr[3], // mov eax, WIN32_SYSCALL_BASE + id
+                    0x0F,
+                    0x05, // syscall
+                    0xC3, // ret
+                    0x90,
+                    0x90,
+                    0x90,
+                    0x90,
+                    0x90,
+                ];
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        stub.as_ptr(),
+                        (shim_virt + (slot_in_page as u64) * 16).as_mut_ptr::<u8>(),
+                        16,
+                    );
+                }
+            }
+        } else {
+            // Ring 3 DispatchMessageA/W trampoline (SMEP-safe WndProc invocation)
+            let dispatch_code: [u8; 38] = [
+                0x53,                   // push rbx
+                0x48, 0x89, 0xCB,       // mov rbx, rcx
+                0x49, 0x89, 0xCA,       // mov r10, rcx
+                0xB8, 0xE1, 0x00, 0x01, 0x00, // mov eax, 0x100E1 (GetMsgWndProc)
+                0x0F, 0x05,             // syscall
+                0x48, 0x85, 0xC0,       // test rax, rax
+                0x75, 0x04,             // jnz +4
+                0x31, 0xC0,             // xor eax, eax
+                0x5B,                   // pop rbx
+                0xC3,                   // ret
+                0x48, 0x8B, 0x0B,       // mov rcx, [rbx]
+                0x8B, 0x53, 0x08,       // mov edx, [rbx+8]
+                0x4C, 0x8B, 0x43, 0x10, // mov r8, [rbx+16]
+                0x4C, 0x8B, 0x4B, 0x18, // mov r9, [rbx+24]
+                0x48,
+            ];
+            let dispatch_tail: [u8; 11] = [
+                0x83, 0xEC, 0x20, // (continued) sub rsp, 0x20
+                0xFF, 0xD0,       // call rax
+                0x48, 0x83, 0xC4, 0x20, // add rsp, 0x20
+                0x5B,             // pop rbx
+                0xC3,             // ret
             ];
             unsafe {
                 core::ptr::copy_nonoverlapping(
-                    stub.as_ptr(),
-                    (shim_virt + (slot_in_page as u64) * 16).as_mut_ptr::<u8>(),
-                    16,
+                    dispatch_code.as_ptr(),
+                    shim_virt.as_mut_ptr::<u8>(),
+                    dispatch_code.len(),
+                );
+                core::ptr::copy_nonoverlapping(
+                    dispatch_tail.as_ptr(),
+                    (shim_virt + dispatch_code.len() as u64).as_mut_ptr::<u8>(),
+                    dispatch_tail.len(),
                 );
             }
         }
@@ -1806,9 +1892,206 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
             } else {
                 read_user_utf16(arg3, 256).unwrap_or_default()
             };
+            crate::wingui::draw_message_box(&title, &text);
             serial_println!("[ranel] [GUI MessageBox] [{}] {}", title, text);
             1 // IDOK
         }
+        // RegisterClassA/ExA & RegisterClassW/ExW
+        202 | 203 => {
+            let Ok(wndproc) = read_user_val::<u64>(arg1 + 8) else {
+                return 0;
+            };
+            let Ok(name_ptr) = read_user_val::<u64>(arg1 + 64) else {
+                return 0;
+            };
+            let class_name = if id == 202 {
+                read_user_cstr(name_ptr, 256).unwrap_or_default()
+            } else {
+                read_user_utf16(name_ptr, 256).unwrap_or_default()
+            };
+            crate::wingui::register_class(&class_name, wndproc);
+            1 // non-zero ATOM
+        }
+        // CreateWindowExA / CreateWindowExW
+        204 | 205 => {
+            let class_name = if id == 204 {
+                read_user_cstr(arg2, 256).unwrap_or_default()
+            } else {
+                read_user_utf16(arg2, 256).unwrap_or_default()
+            };
+            let title = if id == 204 {
+                read_user_cstr(arg3, 256).unwrap_or_default()
+            } else {
+                read_user_utf16(arg3, 256).unwrap_or_default()
+            };
+            let x = stack_arg(frame.rsp, 0) as i32;
+            let y = stack_arg(frame.rsp, 1) as i32;
+            let w = stack_arg(frame.rsp, 2) as i32;
+            let h = stack_arg(frame.rsp, 3) as i32;
+            crate::wingui::create_window(&class_name, &title, x, y, w, h) as i64
+        }
+        // ShowWindow
+        206 => {
+            crate::wingui::show_window(arg1);
+            1
+        }
+        // UpdateWindow
+        207 => {
+            crate::wingui::update_window(arg1);
+            1
+        }
+        // DestroyWindow
+        208 => {
+            crate::wingui::destroy_window(arg1);
+            1
+        }
+        // GetMessageA/W
+        209 => {
+            if let Some((msg, cont)) = crate::wingui::next_message(arg2, true, true) {
+                let _ = write_user_val(arg1, &msg);
+                i64::from(cont)
+            } else {
+                0
+            }
+        }
+        // PeekMessageA/W
+        210 => {
+            let remove = (stack_arg(frame.rsp, 0) & 1) != 0;
+            if let Some((msg, _)) = crate::wingui::next_message(arg2, remove, false) {
+                let _ = write_user_val(arg1, &msg);
+                1
+            } else {
+                0
+            }
+        }
+        // TranslateMessage
+        211 => 1,
+        // DefWindowProcA/W
+        212 => {
+            if arg2 as u32 == crate::wingui::WM_CLOSE {
+                crate::wingui::destroy_window(arg1);
+            } else if arg2 as u32 == crate::wingui::WM_DESTROY {
+                crate::wingui::post_quit(0);
+            }
+            0
+        }
+        // PostQuitMessage
+        213 => {
+            crate::wingui::post_quit(arg1);
+            0
+        }
+        // InvalidateRect
+        214 => {
+            crate::wingui::invalidate_rect(arg1);
+            1
+        }
+        // GetClientRect
+        215 => {
+            if let Some((cw, ch)) = crate::wingui::get_client_rect(arg1) {
+                let rect = [0i32, 0i32, cw, ch];
+                i64::from(write_user_val(arg2, &rect).is_ok())
+            } else {
+                0
+            }
+        }
+        // BeginPaint
+        216 => {
+            let hdc = crate::wingui::begin_paint(arg1);
+            if arg2 != 0 {
+                let (cw, ch) = crate::wingui::get_client_rect(arg1).unwrap_or((800, 500));
+                let _ = write_user_val(arg2, &hdc);
+                let _ = write_user_val(arg2 + 8, &1u32);
+                let _ = write_user_val(arg2 + 12, &[0i32, 0i32, cw, ch]);
+            }
+            hdc as i64
+        }
+        // EndPaint
+        217 => {
+            if let Ok(hdc) = read_user_val::<u64>(arg2) {
+                crate::wingui::release_dc(hdc);
+            }
+            1
+        }
+        // FillRect
+        218 => {
+            if let Ok(rect) = read_user_val::<[i32; 4]>(arg2) {
+                crate::wingui::fill_rect(arg1, rect[0], rect[1], rect[2], rect[3], arg3);
+                1
+            } else {
+                0
+            }
+        }
+        // DrawTextA / DrawTextW
+        219 | 220 => {
+            let text = if id == 219 {
+                read_user_cstr(arg2, 512).unwrap_or_default()
+            } else {
+                read_user_utf16(arg2, 512).unwrap_or_default()
+            };
+            if let Ok(rect) = read_user_val::<[i32; 4]>(arg4) {
+                crate::wingui::text_out(arg1, rect[0] + 4, rect[1] + 4, &text);
+                16
+            } else {
+                0
+            }
+        }
+        // GetDC / ReleaseDC / LoadCursor / LoadIcon
+        221 => crate::wingui::get_dc(arg1) as i64,
+        222 => {
+            crate::wingui::release_dc(arg2);
+            1
+        }
+        223 => 1,
+        // Internal GetMsgWndProc(msg_ptr) helper for Ring 3 DispatchMessage trampoline
+        225 => {
+            let Ok(hwnd) = read_user_val::<u64>(arg1) else {
+                return 0;
+            };
+            crate::wingui::wndproc_for_hwnd(hwnd) as i64
+        }
+        // gdi32
+        230 => crate::wingui::create_solid_brush(arg1 as u32) as i64,
+        231 => crate::wingui::select_object(arg1, arg2) as i64,
+        232 => {
+            crate::wingui::delete_object(arg1);
+            1
+        }
+        233 => crate::wingui::set_text_color(arg1, arg2 as u32) as i64,
+        234 => crate::wingui::set_bk_color(arg1, arg2 as u32) as i64,
+        235 => 1, // SetBkMode
+        236 | 237 => {
+            let text = if id == 236 {
+                read_user_cstr(arg4, 512).unwrap_or_default()
+            } else {
+                read_user_utf16(arg4, 512).unwrap_or_default()
+            };
+            let max_c = stack_arg(frame.rsp, 0) as usize;
+            let trimmed: String = if max_c > 0 && max_c < text.len() {
+                text.chars().take(max_c).collect()
+            } else {
+                text
+            };
+            crate::wingui::text_out(arg1, arg2 as i32, arg3 as i32, &trimmed);
+            1
+        }
+        238 => {
+            crate::wingui::set_pixel(arg1, arg2 as i32, arg3 as i32, arg4 as u32);
+            arg4 as i64
+        }
+        239 => {
+            let b = stack_arg(frame.rsp, 0) as i32;
+            crate::wingui::rectangle(arg1, arg2 as i32, arg3 as i32, arg4 as i32, b);
+            1
+        }
+        240 => {
+            crate::wingui::move_to(arg1, arg2 as i32, arg3 as i32);
+            1
+        }
+        241 => {
+            crate::wingui::line_to(arg1, arg2 as i32, arg3 as i32);
+            1
+        }
+        242 => crate::wingui::get_stock_object(arg1 as i32) as i64,
         _ => {
             crate::audit::record_blocked();
             serial_println!("[ranel] blocked unsupported Win32 import (id={})", id);
