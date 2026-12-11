@@ -23,6 +23,7 @@ enum Mode {
     Demo,
     StdDemo,
     WinDemo,
+    WasmDemo,
     Run(PathBuf),
 }
 
@@ -64,6 +65,7 @@ fn build_target(
     workspace_root: &Path,
     package: &str,
     target: &str,
+    release: bool,
     verbose: bool,
 ) -> Result<(), ExitCode> {
     if verbose {
@@ -72,6 +74,9 @@ fn build_target(
     let mut cmd = Command::new("cargo");
     cmd.current_dir(workspace_root)
         .args(["build", "-p", package, "--target", target]);
+    if release {
+        cmd.arg("--release");
+    }
     if !verbose {
         cmd.arg("--quiet");
     }
@@ -332,7 +337,11 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
             return Err(format!("unknown option: {}", arg));
         }
         if subcmd.is_none()
-            && (arg == "demo" || arg == "std-demo" || arg == "win-demo" || arg == "run")
+            && (arg == "demo"
+                || arg == "std-demo"
+                || arg == "win-demo"
+                || arg == "wasm-demo"
+                || arg == "run")
         {
             subcmd = Some(arg.as_str());
             i += 1;
@@ -361,6 +370,12 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
                 return Err(format!("unexpected argument: {}", extra));
             }
             Mode::WinDemo
+        }
+        Some("wasm-demo") => {
+            if let Some(extra) = positional {
+                return Err(format!("unexpected argument: {}", extra));
+            }
+            Mode::WasmDemo
         }
         Some("demo") | None => {
             if let Some(extra) = positional {
@@ -406,6 +421,7 @@ fn print_usage() {
          \tranel [demo] [options] [-- <guest-args>...]\n\
          \tranel std-demo [options] [-- <guest-args>...]\n\
          \tranel win-demo [options] [-- <guest-args>...]\n\
+         \tranel wasm-demo [options] [-- <guest-args>...]\n\
          \tranel run <path-to-elf-or-exe> [options] [-- <guest-args>...]\n\
          \n\
          Options:\n\
@@ -585,6 +601,7 @@ fn main() -> ExitCode {
                 workspace_root,
                 "ranel-guest-hello",
                 "x86_64-unknown-none",
+                false,
                 opts.verbose,
             ) {
                 return code;
@@ -600,6 +617,7 @@ fn main() -> ExitCode {
                 workspace_root,
                 "ranel-guest-std",
                 "x86_64-unknown-linux-musl",
+                false,
                 opts.verbose,
             ) {
                 return code;
@@ -615,6 +633,7 @@ fn main() -> ExitCode {
                 workspace_root,
                 "ranel-guest-win",
                 "x86_64-pc-windows-msvc",
+                false,
                 opts.verbose,
             ) {
                 return code;
@@ -624,6 +643,22 @@ fn main() -> ExitCode {
                 .join("x86_64-pc-windows-msvc")
                 .join("debug")
                 .join("ranel-guest-win.exe")
+        }
+        Mode::WasmDemo => {
+            if let Err(code) = build_target(
+                workspace_root,
+                "ranel-guest-wasm",
+                "x86_64-unknown-linux-musl",
+                true,
+                opts.verbose,
+            ) {
+                return code;
+            }
+            workspace_root
+                .join("target")
+                .join("x86_64-unknown-linux-musl")
+                .join("release")
+                .join("ranel-guest-wasm")
         }
         Mode::Run(ref p) => {
             let resolved = resolve_path(p);
@@ -685,6 +720,7 @@ fn main() -> ExitCode {
         workspace_root,
         "ranel-kernel",
         "x86_64-unknown-none",
+        false,
         opts.verbose,
     ) {
         return code;
