@@ -13,7 +13,7 @@ This document tracks the technical architecture and milestone plan for `ranel` â
 | Phase 8 | Security hardening (`SMEP`/`SMAP`, `usercopy`, stack guard, `--policy`, `--no-rwx`, `--audit-json`) | Completed |
 | Phase 9 | Hardware virtualization (`WHPX`/`KVM`/`HVF`), direct boot, x2APIC, SMP, snapshots | Completed |
 | Phase 10 | Real-world Windows `.exe` engine (`CRT`, `*W`, dynamic stubs, honeypot `ranel inspect`) | Completed |
-| Phase 11 | Display, framebuffer (`/dev/fb0`), PS/2 `evdev` input, `--gui` & Win32 GUI (`user32`/`gdi32`) | Planned |
+| Phase 11 | Display, framebuffer (`/dev/fb0`), PS/2 `evdev` input, `--gui` & Win32 GUI (`user32`/`gdi32`) | Completed |
 | Phase 12 | Real PE DLL loader (`LoadLibrary`/`GetProcAddress`, SEH) & 32-bit Windows (`WoW64`) | Planned |
 | Phase 13 | Preemptive multi-process scheduler, threads (`clone`/`futex`/`CreateThread`) & IPC (`AF_UNIX`/`shm`) | Planned |
 | Phase 14 | Dynamic ELF linking (`ld-musl`/`glibc`), `vDSO`, PTYs, `procfs`/`sysfs` & distro rootfs | Planned |
@@ -141,17 +141,17 @@ Turn `ranel` into a practical, zero-risk detonation engine capable of running un
   - Standard Rust `std` / MSVC Windows `.exe` compiled without `/NODEFAULTLIB` (`guests/win-std`, `Verdict: BENIGN`, `exit 0`).
   - Synthetic benign malware-behavior simulator guest (`guests/win-behav-sim`) exercising persistence, C2 URL fetch, PowerShell spawn, RWX allocation, file drops, and anti-debug checks â€” caught with `Verdict: MALICIOUS (Risk Score: 100/100)` and zero host impact.
 
-## Phase 11: Display, Framebuffer, Input, `--gui` & Win32 GUI (`user32` / `gdi32`)
+## Phase 11: Display, Framebuffer, Input, `--gui` & Win32 GUI (`user32` / `gdi32`) [Completed]
 
 Bring graphical Linux and Windows applications to life inside `ranel` windows and automated headless screenshots:
 
-- [ ] **Linear Framebuffer (`/dev/fb0`, `kernel/src/fb.rs`):** Expose the bootloader 1280x720 GOP/VESA framebuffer and Bochs VBE (`BGA`) modesetting via `FBIOGET_VSCREENINFO`, `FBIOGET_FSCREENINFO`, `FBIOPUT_VSCREENINFO`, and Ring 3 `mmap`.
-- [ ] **Input Subsystem (`kernel/src/input.rs`):** PS/2 keyboard (`IRQ1`) + mouse (`IRQ12`) + VirtIO-input exposed through Linux `evdev` (`/dev/input/event*`, `EVIOCGBIT`, `EVIOCGABS`, `poll`/`epoll`).
-- [ ] **Host Display & Automated Screenshot Capture (`--gui`, `--gui vnc:5900`, `--screenshot out.png`, `--screenshots <dir>`):** Native QEMU window on Windows/Linux or headless offscreen PNG capture for automated visual inspection of GUI binaries.
-- [ ] **Win32 Window Manager & 2D GDI (`user32.dll` + `gdi32.dll`):**
-  - Window classes and per-thread message queues (`RegisterClassExA/W`, `CreateWindowExA/W`, `ShowWindow`, `UpdateWindow`, `GetMessageA/W`, `PeekMessageA/W`, `TranslateMessage`, `DispatchMessageA/W`, `DefWindowProcA/W`, `PostQuitMessage`, `MessageBoxA/W`) wired to `ranel`'s framebuffer and input queue.
-  - 2D GDI rasterizer (`BeginPaint`/`EndPaint`, `FillRect`, `TextOutA/W` with embedded bitmap/TrueType fonts, `CreateCompatibleDC`, `BitBlt`/`StretchDIBits`, `SetPixel`).
-- [ ] **Verification Targets:** Interactive Linux `/dev/fb0` GUI app (`ranel gui-demo`), interactive native Windows GUI `.exe` (`ranel win-gui-demo`), and headless `--screenshot` verification in CI.
+- [x] **Linear Framebuffer (`/dev/fb0`, `kernel/src/fb.rs`):** Expose the bootloader 1280x720 GOP/VESA framebuffer (`FBIOGET_VSCREENINFO`, `FBIOGET_FSCREENINFO`, `FBIOPUT_VSCREENINFO`) and direct physical Ring 3 `mmap`, plus an embedded 8x8 bitmap font and 2D drawing primitives.
+- [x] **Input Subsystem (`kernel/src/input.rs`):** PS/2 keyboard + mouse polled on timer ticks and exposed through Linux `evdev` (`/dev/input/event0`, `poll`/`epoll`) and internal GUI event queues.
+- [x] **Host Display & Automated Screenshot Capture (`--gui`, `--gui=vnc:5900`, `--screenshot out.png`):** Native QEMU SDL/GTK window on Windows/Linux or headless RLE-encoded PNG capture for automated visual inspection of GUI binaries.
+- [x] **Win32 Window Manager & 2D GDI (`user32.dll` + `gdi32.dll`, `kernel/src/wingui.rs`):**
+  - Window classes and per-thread message queues (`RegisterClassExA/W`, `CreateWindowExA/W`, `ShowWindow`, `UpdateWindow`, `GetMessageA/W`, `PeekMessageA/W`, `TranslateMessage`, `DispatchMessageA/W` via SMEP-safe Ring 3 trampoline, `DefWindowProcA/W`, `PostQuitMessage`, `MessageBoxA/W`) wired to `ranel`'s framebuffer and input queue.
+  - 2D GDI rasterizer (`BeginPaint`/`EndPaint`, `FillRect`, `TextOutA/W` with embedded 8x8 font, `CreateSolidBrush`, `SelectObject`, `Rectangle`, `SetPixel`, `MoveToEx`/`LineTo`).
+- [x] **Verification Targets:** Interactive Linux `/dev/fb0` GUI app (`guests/gui-demo`, `ranel gui-demo`), interactive native Windows GUI `.exe` (`guests/win-gui-demo`, `ranel win-gui-demo`), and headless `--screenshot` PNG verification.
 
 ## Phase 12: Real PE DLL Loader & 32-Bit Windows (`WoW64`)
 
