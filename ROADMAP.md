@@ -60,10 +60,10 @@ Make `ranel` practical for CLI pipelines, automated grading, and AI tool executi
 
 Expand syscall and VFS coverage so unmodified static Linux tooling runs out of the box:
 
-- [ ] **Full Directory & Pipe Semantics:** `getdents64`, `mkdirat`, `rmdir`, `chdir`, `fchdir`, `readlinkat`, `renameat2`, `ftruncate`, `statfs`, `pipe2`, `dup`, `dup2`, `dup3`, `pread64`, `pwrite64`.
-- [ ] **File-Backed `mmap`:** Support `mmap` with valid `fd` (read-only shared and private `MAP_PRIVATE` copy-on-write mappings) for binaries that `mmap` data files or runtime assets.
-- [ ] **Polling & Non-Blocking I/O:** `ppoll`, `epoll_create1`, `epoll_ctl`, `epoll_wait`, `eventfd2`, `timerfd_*`.
-- [ ] **Signal Delivery:** Per-task signal masks, `rt_sigreturn`, `kill`/`tgkill`, and user-space signal trampoline execution for runtimes (such as static Go binaries) that rely on `SIGSEGV`/`SIGURG` handlers.
+- [x] **Full Directory & Pipe Semantics:** `getdents64`, `mkdir`/`mkdirat`, `rmdir`, `chdir`, `fchdir`, `rename`/`renameat`/`renameat2`, `ftruncate`, `statfs`/`fstatfs`, `pipe`/`pipe2`, `dup`/`dup2`/`dup3`, `pread64`/`pwrite64`, `fcntl(F_DUPFD)`.
+- [x] **File-Backed `mmap`:** Support `mmap` with valid `fd` and page-aligned `offset` (`MAP_PRIVATE` / read-only mappings) bounded by `--ram`.
+- [x] **Polling & Event Readiness:** `poll`/`ppoll`, `eventfd`/`eventfd2`, `epoll_create1`, `epoll_ctl`, `epoll_wait`/`epoll_pwait`.
+- [x] **Signal Delivery:** Per-task signal dispositions and masks (`rt_sigaction`, `rt_sigprocmask`), `kill`/`tgkill`, Ring 3 `UserSignalFrame` stack delivery, and `rt_sigreturn`.
 - [ ] **Verified Runtime Targets:**
   - Static BusyBox (`sh`, `ls`, `cat`, `grep`, `awk`) running inside `ranel`.
   - Static Go CLI binary compiled with `CGO_ENABLED=0 GOOS=linux GOARCH=amd64`.
