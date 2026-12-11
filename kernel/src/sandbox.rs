@@ -430,10 +430,22 @@ fn flags_from_prot(prot: u64) -> PageTableFlags {
     flags
 }
 
-pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, _fd: u64, _offset: u64) -> i64 {
-    if len == 0 || (flags & MAP_ANONYMOUS) == 0 {
+pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> i64 {
+    if len == 0 {
         return EINVAL;
     }
+
+    let file_data: Option<Vec<u8>> = if (flags & MAP_ANONYMOUS) == 0 {
+        if (offset & 4095) != 0 {
+            return EINVAL;
+        }
+        match crate::vfs::read_file_region(fd, offset as usize, len as usize) {
+            Ok(data) => Some(data),
+            Err(e) => return e,
+        }
+    } else {
+        None
+    };
 
     let Some(aligned_len) = len.checked_add(4095).map(|v| v & !4095) else {
         return ENOMEM;
@@ -481,8 +493,8 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, _fd: u64, _offset: u
     let parent_flags =
         PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
 
-    for page in Page::range_inclusive(start_page, end_page) {
-        match rt.mapper.translate(page.start_address()) {
+    for (page_idx, page) in Page::range_inclusive(start_page, end_page).enumerate() {
+        let frame_phys = match rt.mapper.translate(page.start_address()) {
             TranslateResult::NotMapped => {
                 let next_total = rt.guest_mapped_bytes.saturating_add(4096);
                 if next_total > rt.ram_limit_bytes {
@@ -520,6 +532,7 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, _fd: u64, _offset: u
                 }
                 x86_64::instructions::tlb::flush(page.start_address());
                 rt.guest_mapped_bytes = next_total;
+                frame.start_address().as_u64()
             }
             TranslateResult::Mapped {
                 frame: MappedFrame::Size4KiB(existing_frame),
@@ -531,8 +544,20 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, _fd: u64, _offset: u
                     let _ = rt.mapper.update_flags(page, leaf_flags);
                 }
                 x86_64::instructions::tlb::flush(page.start_address());
+                existing_frame.start_address().as_u64()
             }
             _ => return ENOMEM,
+        };
+
+        if let Some(ref data) = file_data {
+            let file_off = page_idx * 4096;
+            if file_off < data.len() {
+                let copy_len = (data.len() - file_off).min(4096);
+                let dst = (rt.phys_mem_offset + frame_phys).as_mut_ptr::<u8>();
+                unsafe {
+                    core::ptr::copy_nonoverlapping(data[file_off..file_off + copy_len].as_ptr(), dst, copy_len);
+                }
+            }
         }
     }
 
