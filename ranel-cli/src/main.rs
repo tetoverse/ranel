@@ -1181,7 +1181,7 @@ fn ensure_base_bios_image(workspace_root: &Path, kernel_path: &Path, verbose: bo
 
 fn test_hw_accel(qemu: &Path, accel: &str) -> bool {
     let mut child = match Command::new(qemu)
-        .args(["-accel", accel, "-M", "none", "-display", "none", "-S"])
+        .args(["-accel", accel, "-M", "pc", "-m", "32M", "-display", "none", "-S"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -1189,15 +1189,17 @@ fn test_hw_accel(qemu: &Path, accel: &str) -> bool {
         Ok(c) => c,
         Err(_) => return false,
     };
-    std::thread::sleep(std::time::Duration::from_millis(120));
-    match child.try_wait() {
-        Ok(None) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            true
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        match child.try_wait() {
+            Ok(Some(_)) => return false,
+            Ok(None) => {}
+            Err(_) => return false,
         }
-        _ => false,
     }
+    let _ = child.kill();
+    let _ = child.wait();
+    true
 }
 
 fn probe_and_select_accel(
