@@ -4,9 +4,9 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Mutex;
 use x86_64::structures::paging::mapper::{MappedFrame, TranslateResult};
 use x86_64::structures::paging::{
-    FrameAllocator, Mapper, OffsetPageTable, Page, PageTableFlags, Size4KiB, Translate,
+    FrameAllocator, Mapper, OffsetPageTable, Page, PageTableFlags, PhysFrame, Size4KiB, Translate,
 };
-use x86_64::VirtAddr;
+use x86_64::{PhysAddr, VirtAddr};
 
 use crate::hardening::{self, SyscallPolicy};
 use crate::memory::BootInfoFrameAllocator;
@@ -24,6 +24,8 @@ pub const FLAG_AUDIT: u64 = 1 << 4;
 pub const FLAG_INSPECT: u64 = 1 << 5;
 pub const FLAG_ALLOW_UNKNOWN_APIS: u64 = 1 << 6;
 pub const FLAG_STEALTH: u64 = 1 << 7;
+pub const FLAG_SCREENSHOT: u64 = 1 << 8;
+pub const FLAG_GUI: u64 = 1 << 9;
 
 pub const GUEST_BRK_MIN_BASE: u64 = 0x0000_0000_1000_0000;
 const GUEST_BRK_MAX_LIMIT: u64 = 0x0000_0000_2000_0000;
@@ -101,6 +103,8 @@ pub struct SandboxConfig<'a> {
     pub inspect: bool,
     pub allow_unknown_apis: bool,
     pub stealth: bool,
+    pub screenshot: bool,
+    pub gui: bool,
     pub elf_bytes: &'a [u8],
     pub stdin_bytes: &'a [u8],
     pub argv: Vec<String>,
@@ -270,6 +274,8 @@ pub fn parse_ramdisk(ramdisk: &[u8]) -> Result<SandboxConfig<'_>, &'static str> 
             inspect: (flags & FLAG_INSPECT) != 0,
             allow_unknown_apis: (flags & FLAG_ALLOW_UNKNOWN_APIS) != 0,
             stealth: (flags & FLAG_STEALTH) != 0,
+            screenshot: (flags & FLAG_SCREENSHOT) != 0,
+            gui: (flags & FLAG_GUI) != 0,
             elf_bytes,
             stdin_bytes,
             argv,
@@ -304,6 +310,8 @@ pub fn parse_ramdisk(ramdisk: &[u8]) -> Result<SandboxConfig<'_>, &'static str> 
             inspect: false,
             allow_unknown_apis: false,
             stealth: false,
+            screenshot: false,
+            gui: false,
             elf_bytes: &ramdisk[32..total],
             stdin_bytes: &[],
             argv: Vec::new(),
@@ -322,6 +330,8 @@ pub fn parse_ramdisk(ramdisk: &[u8]) -> Result<SandboxConfig<'_>, &'static str> 
             inspect: false,
             allow_unknown_apis: false,
             stealth: false,
+            screenshot: false,
+            gui: false,
             elf_bytes: ramdisk,
             stdin_bytes: &[],
             argv: Vec::new(),
@@ -512,6 +522,69 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64
     }
     if let Err(e) = check_prot_policy(prot) {
         return e;
+    }
+
+    if (flags & MAP_ANONYMOUS) == 0 && crate::vfs::is_framebuffer_fd(fd) {
+        if (offset & 4095) != 0 {
+            return EINVAL;
+        }
+        let Some(fb) = crate::fb::info() else {
+            return EINVAL;
+        };
+        if fb.phys_addr == 0 || (offset as usize) >= fb.byte_len {
+            return EINVAL;
+        }
+        let map_len = (len as usize).min(fb.byte_len - offset as usize) as u64;
+        let Some(aligned_len) = map_len.checked_add(4095).map(|v| v & !4095) else {
+            return ENOMEM;
+        };
+        if aligned_len == 0 {
+            return EINVAL;
+        }
+        let mut guard = RUNTIME.lock();
+        let Some(rt) = guard.as_mut() else {
+            return ENOMEM;
+        };
+        let base = if (flags & MAP_FIXED) != 0 {
+            if (addr & 4095) != 0 || addr < USER_ADDR_MIN {
+                return EINVAL;
+            }
+            addr
+        } else {
+            let candidate = rt.mmap_next;
+            let Some(end) = candidate.checked_add(aligned_len) else {
+                return ENOMEM;
+            };
+            if end > GUEST_MMAP_LIMIT {
+                return ENOMEM;
+            }
+            rt.mmap_next = end;
+            candidate
+        };
+        let fb_flags = PageTableFlags::PRESENT
+            | PageTableFlags::WRITABLE
+            | PageTableFlags::USER_ACCESSIBLE
+            | PageTableFlags::NO_EXECUTE;
+        let parent_flags =
+            PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
+        let pages = (aligned_len / 4096) as usize;
+        for idx in 0..pages {
+            let page_vaddr = VirtAddr::new(base + (idx as u64) * 4096);
+            let page = Page::<Size4KiB>::containing_address(page_vaddr);
+            let phys = fb.phys_addr + offset + (idx as u64) * 4096;
+            let frame = PhysFrame::containing_address(PhysAddr::new(phys));
+            unsafe {
+                if rt
+                    .mapper
+                    .map_to_with_table_flags(page, frame, fb_flags, parent_flags, &mut rt.frame_allocator)
+                    .is_err()
+                {
+                    return ENOMEM;
+                }
+            }
+            x86_64::instructions::tlb::flush(page_vaddr);
+        }
+        return base as i64;
     }
 
     let file_data: Option<Vec<u8>> = if (flags & MAP_ANONYMOUS) == 0 {
