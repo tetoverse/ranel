@@ -766,7 +766,9 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
             if arg2 < 8 {
                 EINVAL
             } else {
-                match write_user_val(arg3, &1u64) {
+                let cpus = crate::smp::online_cpus().clamp(1, 64);
+                let mask = if cpus == 64 { u64::MAX } else { (1u64 << cpus) - 1 };
+                match write_user_val(arg3, &mask) {
                     Ok(()) => 8,
                     Err(e) => e,
                 }
