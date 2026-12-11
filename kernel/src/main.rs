@@ -5,8 +5,10 @@
 extern crate alloc;
 
 mod allocator;
+mod audit;
 mod elf;
 mod gdt;
+mod hardening;
 mod interrupts;
 mod memory;
 mod pe;
@@ -16,6 +18,7 @@ mod serial;
 mod signal;
 mod syscall;
 mod timer;
+mod usercopy;
 mod usermode;
 mod vfs;
 mod win32;
@@ -52,7 +55,9 @@ fn enable_sse() {
 
 fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     enable_sse();
-    serial_println!("[ranel] kernel booted (Phase 7)");
+    let (smep, smap) = hardening::enable_cpu_protections();
+    serial_println!("[ranel] kernel booted (Phase 8)");
+    serial_println!("[ranel] CPU protections: SMEP={}, SMAP={}", smep, smap);
 
     gdt::init();
     interrupts::init_idt();
@@ -118,11 +123,16 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                 )
             };
             let cfg = sandbox::parse_ramdisk(ramdisk_bytes).expect("invalid ramdisk");
+            let is_pe = cfg.elf_bytes.starts_with(b"MZ");
             sandbox::set_deterministic(cfg.deterministic);
+            hardening::configure(cfg.policy, cfg.no_rwx);
+            audit::init(cfg.audit, if is_pe { "pe32+" } else { "elf64" });
             serial_println!(
-                "[ranel] sandbox limits: timeout={} ms, ram={} KiB, deterministic={}",
+                "[ranel] sandbox limits: timeout={} ms, ram={} KiB, policy={}, no_rwx={}, deterministic={}",
                 cfg.timeout_ms,
                 cfg.ram_limit_bytes / 1024,
+                cfg.policy.as_str(),
+                cfg.no_rwx,
                 cfg.deterministic
             );
             serial_println!(
@@ -131,7 +141,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             );
 
             let (entry_point, user_stack_top, initial_pages, max_vaddr) =
-                if cfg.elf_bytes.starts_with(b"MZ") {
+                if is_pe {
                     let loaded = pe::load_pe(
                         cfg.elf_bytes,
                         &mut mapper,
