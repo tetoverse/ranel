@@ -1,6 +1,10 @@
+use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::string::String;
 use alloc::vec;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use spin::Mutex;
 use x86_64::registers::model_specific::Msr;
 use x86_64::structures::paging::{
     FrameAllocator, Mapper, OffsetPageTable, Page, PageTableFlags, Size4KiB,
@@ -10,66 +14,306 @@ use x86_64::VirtAddr;
 use crate::qemu::QemuExitCode;
 use crate::serial_println;
 use crate::syscall::SyscallFrame;
-use crate::usercopy::{copy_from_user, copy_to_user, read_user_cstr, read_user_val, write_user_val};
+use crate::usercopy::{
+    copy_from_user, copy_to_user, read_user_cstr, read_user_utf16, read_user_val, write_user_cstr,
+    write_user_utf16, write_user_val,
+};
 use crate::usermode::{USER_STACK_SIZE, USER_STACK_TOP};
 
 pub const WIN32_SYSCALL_BASE: u64 = 0x10000;
 pub const WIN32_SHIM_BASE: u64 = 0x0000_0000_0800_0000;
+pub const WIN32_SHIM_PAGES: usize = 4; // 1024 slots x 16 bytes
 pub const WIN32_TEB_BASE: u64 = 0x0000_0000_0801_0000;
 pub const WIN32_CMDLINE_BASE: u64 = 0x0000_0000_0802_0000;
+pub const WIN32_CMDLINE_W_BASE: u64 = 0x0000_0000_0802_1000;
+pub const WIN32_ENV_A_BASE: u64 = 0x0000_0000_0802_2000;
+pub const WIN32_ENV_W_BASE: u64 = 0x0000_0000_0802_3000;
 
 const WIN32_HANDLE_OFFSET: u64 = 0x100;
 const INVALID_HANDLE_VALUE: i64 = -1;
 const FAKE_PROCESS_HEAP: u64 = 0x0000_0000_5000_0000;
-pub const WIN32_UNSUPPORTED_ID: u32 = 255;
+pub const WIN32_UNSUPPORTED_ID: u32 = 511;
+const DYNAMIC_STUB_START: u32 = 512;
+const DYNAMIC_STUB_MAX: u32 = 1024;
 
 static LAST_ERROR: AtomicU32 = AtomicU32::new(0);
 static IMAGE_BASE: AtomicU64 = AtomicU64::new(0);
+static NEXT_TLS_INDEX: AtomicU32 = AtomicU32::new(0);
+static NEXT_FLS_INDEX: AtomicU32 = AtomicU32::new(0);
+static NEXT_FAKE_HANDLE: AtomicU64 = AtomicU64::new(0x2000_0001);
+
+static TLS_SLOTS: Mutex<[u64; 128]> = Mutex::new([0u64; 128]);
+static FLS_SLOTS: Mutex<[u64; 128]> = Mutex::new([0u64; 128]);
+static HEAP_ALLOCS: Mutex<BTreeMap<u64, usize>> = Mutex::new(BTreeMap::new());
+static HANDLE_PATHS: Mutex<BTreeMap<u64, (String, usize)>> = Mutex::new(BTreeMap::new());
+static DYNAMIC_STUBS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+static LOADED_MODULES: Mutex<BTreeMap<u64, String>> = Mutex::new(BTreeMap::new());
+static WIN_CWD: Mutex<String> = Mutex::new(String::new());
+
+pub fn reset_runtime() {
+    LAST_ERROR.store(0, Ordering::Relaxed);
+    IMAGE_BASE.store(0, Ordering::Relaxed);
+    NEXT_TLS_INDEX.store(0, Ordering::Relaxed);
+    NEXT_FLS_INDEX.store(0, Ordering::Relaxed);
+    NEXT_FAKE_HANDLE.store(0x2000_0001, Ordering::Relaxed);
+    *TLS_SLOTS.lock() = [0u64; 128];
+    *FLS_SLOTS.lock() = [0u64; 128];
+    HEAP_ALLOCS.lock().clear();
+    HANDLE_PATHS.lock().clear();
+    DYNAMIC_STUBS.lock().clear();
+    LOADED_MODULES.lock().clear();
+    *WIN_CWD.lock() = String::from("C:\\");
+}
 
 pub fn shim_addr_for_id(id: u32) -> u64 {
     WIN32_SHIM_BASE + (id as u64) * 16
 }
 
 pub fn resolve_import(dll_name: &str, func_name: &str) -> u32 {
-    let dll_lower = dll_name.to_ascii_lowercase();
-    let is_core = dll_lower.starts_with("kernel32")
-        || dll_lower.starts_with("ntdll")
-        || dll_lower.starts_with("api-ms-win-core");
-    if !is_core {
+    let dll = dll_name.to_ascii_lowercase();
+    if dll.starts_with("kernel32")
+        || dll.starts_with("kernelbase")
+        || dll.starts_with("api-ms-win-core")
+        || dll.starts_with("api-ms-win-crt")
+        || dll.starts_with("ucrtbase")
+        || dll.starts_with("msvcrt")
+        || dll.starts_with("vcruntime")
+    {
+        match func_name {
+            "ExitProcess" => 0,
+            "GetStdHandle" => 1,
+            "WriteFile" => 2,
+            "WriteConsoleA" => 3,
+            "ReadFile" => 4,
+            "CreateFileA" => 5,
+            "CloseHandle" => 6,
+            "DeleteFileA" => 7,
+            "GetFileSizeEx" => 8,
+            "SetFilePointerEx" => 9,
+            "VirtualAlloc" => 10,
+            "VirtualFree" => 11,
+            "GetProcessHeap" => 12,
+            "HeapAlloc" => 13,
+            "HeapFree" => 14,
+            "GetCommandLineA" => 15,
+            "GetCurrentProcessId" => 16,
+            "GetCurrentThreadId" => 17,
+            "GetLastError" => 18,
+            "SetLastError" => 19,
+            "QueryPerformanceCounter" => 20,
+            "QueryPerformanceFrequency" => 21,
+            "GetModuleHandleA" => 22,
+            "GetProcAddress" => 23,
+            "TerminateProcess" => 24,
+            "GetSystemTimeAsFileTime" | "GetSystemTimePreciseAsFileTime" => 25,
+            "IsDebuggerPresent" => 26,
+            "VirtualProtect" => 27,
+            "WriteConsoleW" => 28,
+            "CreateFileW" => 29,
+            "DeleteFileW" => 30,
+            "GetFileAttributesA" => 31,
+            "GetFileAttributesW" => 32,
+            "GetFileType" => 33,
+            "GetConsoleMode" => 34,
+            "SetConsoleMode" => 35,
+            "SetStdHandle" => 36,
+            "FlushFileBuffers" => 37,
+            "CreateDirectoryA" => 38,
+            "CreateDirectoryW" => 39,
+            "GetTempPathA" => 40,
+            "GetTempPathW" => 41,
+            "GetCurrentDirectoryA" => 42,
+            "GetCurrentDirectoryW" => 43,
+            "SetCurrentDirectoryA" => 44,
+            "SetCurrentDirectoryW" => 45,
+            "GetSystemDirectoryA" => 46,
+            "GetSystemDirectoryW" => 47,
+            "GetWindowsDirectoryA" => 48,
+            "GetWindowsDirectoryW" => 49,
+            "GetModuleFileNameA" => 50,
+            "GetModuleFileNameW" => 51,
+            "GetCommandLineW" => 52,
+            "GetModuleHandleW" => 53,
+            "GetModuleHandleExW" => 54,
+            "LoadLibraryA" => 55,
+            "LoadLibraryW" | "LoadLibraryExW" => 56,
+            "FreeLibrary" => 57,
+            "GetEnvironmentStrings" => 58,
+            "GetEnvironmentStringsW" => 59,
+            "FreeEnvironmentStringsA" | "FreeEnvironmentStringsW" => 60,
+            "GetEnvironmentVariableA" => 61,
+            "GetEnvironmentVariableW" => 62,
+            "ExpandEnvironmentStringsW" => 63,
+            "HeapReAlloc" => 64,
+            "HeapSize" => 65,
+            "HeapCreate" => 66,
+            "HeapDestroy" => 67,
+            "GetProcessHeaps" => 68,
+            "TlsAlloc" => 69,
+            "TlsGetValue" => 70,
+            "TlsSetValue" => 71,
+            "TlsFree" => 72,
+            "FlsAlloc" => 73,
+            "FlsGetValue" => 74,
+            "FlsSetValue" => 75,
+            "FlsFree" => 76,
+            "InitializeCriticalSection"
+            | "InitializeCriticalSectionAndSpinCount"
+            | "InitializeCriticalSectionEx" => 77,
+            "EnterCriticalSection"
+            | "LeaveCriticalSection"
+            | "DeleteCriticalSection"
+            | "AcquireSRWLockExclusive"
+            | "ReleaseSRWLockExclusive"
+            | "AcquireSRWLockShared"
+            | "ReleaseSRWLockShared"
+            | "TryAcquireSRWLockExclusive"
+            | "SetThreadStackGuarantee" => 78,
+            "InitOnceBeginInitialize" => 79,
+            "InitOnceComplete" => 80,
+            "EncodePointer" | "DecodePointer" => 81,
+            "SetUnhandledExceptionFilter" | "AddVectoredExceptionHandler" => 82,
+            "UnhandledExceptionFilter" => 83,
+            "WideCharToMultiByte" => 84,
+            "MultiByteToWideChar" => 85,
+            "GetACP" | "GetOEMCP" => 86,
+            "GetCPInfo" => 87,
+            "IsValidCodePage" => 88,
+            "GetConsoleOutputCP" | "GetConsoleCP" => 89,
+            "GetStartupInfoW" => 90,
+            "GetCurrentProcess" => 91,
+            "GetCurrentThread" => 92,
+            "GetSystemInfo" | "GetNativeSystemInfo" => 93,
+            "GetTickCount" | "GetTickCount64" => 94,
+            "Sleep" => 95,
+            "CheckRemoteDebuggerPresent" => 96,
+            "IsProcessorFeaturePresent" => 97,
+            "GetComputerNameA" => 98,
+            "GetComputerNameW" => 99,
+            "GetFullPathNameW" => 100,
+            "GetFinalPathNameByHandleW" => 101,
+            "GetFileInformationByHandle" => 102,
+            "SetFileInformationByHandle" | "GetFileInformationByHandleEx" => 103,
+            "FormatMessageW" => 104,
+            "GetVersionExW" => 105,
+            "CreateProcessA" => 110,
+            "CreateProcessW" => 111,
+            "WinExec" => 112,
+            "OpenProcess" => 113,
+            "WriteProcessMemory" => 114,
+            "CreateRemoteThread" => 115,
+            "VirtualAllocEx" => 116,
+            "VirtualProtectEx" => 117,
+            "RtlCaptureContext" | "RtlLookupFunctionEntry" | "RtlVirtualUnwind" => 118,
+            "GetStringTypeW" => 119,
+            "LCMapStringW" | "LCMapStringEx" => 120,
+            "FindFirstFileW" | "FindNextFileW" => 121,
+            "FindClose" => 122,
+            _ => WIN32_UNSUPPORTED_ID,
+        }
+    } else if dll.starts_with("ntdll") {
+        match func_name {
+            "RtlExitUserProcess" => 0,
+            "NtQuerySystemInformation" => 130,
+            "NtQueryInformationProcess" => 131,
+            "NtAllocateVirtualMemory" => 132,
+            "NtProtectVirtualMemory" => 133,
+            "NtClose" => 6,
+            "RtlNtStatusToDosError" => 134,
+            "NtWriteFile" => 135,
+            "NtReadFile" => 136,
+            "RtlCaptureContext" | "RtlLookupFunctionEntry" | "RtlVirtualUnwind" => 118,
+            _ => WIN32_UNSUPPORTED_ID,
+        }
+    } else if dll.starts_with("bcrypt") {
+        match func_name {
+            "BCryptGenRandom" => 140,
+            "ProcessPrng" => 141,
+            _ => WIN32_UNSUPPORTED_ID,
+        }
+    } else if dll.starts_with("advapi32") {
+        match func_name {
+            "RegOpenKeyExA" => 150,
+            "RegOpenKeyExW" => 151,
+            "RegCreateKeyExA" => 152,
+            "RegCreateKeyExW" => 153,
+            "RegQueryValueExA" => 154,
+            "RegQueryValueExW" => 155,
+            "RegSetValueExA" => 156,
+            "RegSetValueExW" => 157,
+            "RegDeleteValueA" => 158,
+            "RegDeleteValueW" => 159,
+            "RegCloseKey" => 160,
+            "GetUserNameA" => 161,
+            "GetUserNameW" => 162,
+            _ => WIN32_UNSUPPORTED_ID,
+        }
+    } else if dll.starts_with("ws2_32") {
+        match func_name {
+            "WSAStartup" => 170,
+            "WSACleanup" => 171,
+            "socket" => 172,
+            "getaddrinfo" => 173,
+            "gethostbyname" => 174,
+            "connect" => 175,
+            "send" => 176,
+            "recv" => 177,
+            "closesocket" => 178,
+            _ => WIN32_UNSUPPORTED_ID,
+        }
+    } else if dll.starts_with("wininet") || dll.starts_with("winhttp") || dll.starts_with("urlmon") {
+        match func_name {
+            "InternetOpenA" | "InternetOpenW" | "WinHttpOpen" => 180,
+            "InternetConnectA" | "InternetConnectW" | "WinHttpConnect" => 181,
+            "InternetOpenUrlA" | "InternetOpenUrlW" => 182,
+            "HttpOpenRequestA" | "HttpOpenRequestW" | "WinHttpOpenRequest" => 183,
+            "HttpSendRequestA" | "HttpSendRequestW" | "WinHttpSendRequest" => 184,
+            "InternetReadFile" => 185,
+            "InternetCloseHandle" | "WinHttpCloseHandle" => 186,
+            "URLDownloadToFileA" => 187,
+            "URLDownloadToFileW" => 188,
+            _ => WIN32_UNSUPPORTED_ID,
+        }
+    } else if dll.starts_with("shell32") {
+        match func_name {
+            "ShellExecuteA" => 190,
+            "ShellExecuteW" => 191,
+            "ShellExecuteExW" => 192,
+            "CommandLineToArgvW" => 193,
+            _ => WIN32_UNSUPPORTED_ID,
+        }
+    } else if dll.starts_with("user32") {
+        match func_name {
+            "MessageBoxA" => 200,
+            "MessageBoxW" => 201,
+            _ => WIN32_UNSUPPORTED_ID,
+        }
+    } else {
+        WIN32_UNSUPPORTED_ID
+    }
+}
+
+pub fn resolve_or_stub(dll_name: &str, func_name: &str) -> u32 {
+    let id = resolve_import(dll_name, func_name);
+    if id != WIN32_UNSUPPORTED_ID {
+        return id;
+    }
+    if !crate::inspect::allow_unknown_apis() {
         return WIN32_UNSUPPORTED_ID;
     }
-
-    match func_name {
-        "ExitProcess" | "RtlExitUserProcess" => 0,
-        "GetStdHandle" => 1,
-        "WriteFile" => 2,
-        "WriteConsoleA" => 3,
-        "ReadFile" => 4,
-        "CreateFileA" => 5,
-        "CloseHandle" => 6,
-        "DeleteFileA" => 7,
-        "GetFileSizeEx" => 8,
-        "SetFilePointerEx" => 9,
-        "VirtualAlloc" => 10,
-        "VirtualFree" => 11,
-        "GetProcessHeap" => 12,
-        "HeapAlloc" => 13,
-        "HeapFree" => 14,
-        "GetCommandLineA" => 15,
-        "GetCurrentProcessId" => 16,
-        "GetCurrentThreadId" => 17,
-        "GetLastError" => 18,
-        "SetLastError" => 19,
-        "QueryPerformanceCounter" => 20,
-        "QueryPerformanceFrequency" => 21,
-        "GetModuleHandleA" => 22,
-        "GetProcAddress" => 23,
-        "TerminateProcess" => 24,
-        "GetSystemTimeAsFileTime" => 25,
-        "IsDebuggerPresent" => 26,
-        "VirtualProtect" => 27,
-        _ => WIN32_UNSUPPORTED_ID,
+    let mut stubs = DYNAMIC_STUBS.lock();
+    if let Some(pos) = stubs
+        .iter()
+        .position(|(d, f)| d.eq_ignore_ascii_case(dll_name) && f == func_name)
+    {
+        return DYNAMIC_STUB_START + pos as u32;
     }
+    let next = DYNAMIC_STUB_START + stubs.len() as u32;
+    if next >= DYNAMIC_STUB_MAX {
+        return WIN32_UNSUPPORTED_ID;
+    }
+    stubs.push((String::from(dll_name), String::from(func_name)));
+    next
 }
 
 fn map_win32_page(
@@ -102,45 +346,48 @@ pub fn setup_runtime(
     phys_mem_offset: VirtAddr,
     image_base: u64,
     argv: &[String],
+    env: &[String],
 ) -> Result<usize, &'static str> {
-    LAST_ERROR.store(0, Ordering::Relaxed);
     IMAGE_BASE.store(image_base, Ordering::Relaxed);
 
-    // 1. Executable Ring 3 trampoline page (256 slots x 16 bytes)
+    // 1. Executable Ring 3 trampoline pages (1024 slots x 16 bytes)
     let shim_flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
-    let shim_virt = map_win32_page(
-        mapper,
-        frame_allocator,
-        phys_mem_offset,
-        WIN32_SHIM_BASE,
-        shim_flags,
-    )?;
-    for id in 0..256u32 {
-        let syscall_nr = (WIN32_SYSCALL_BASE as u32 + id).to_le_bytes();
-        let stub: [u8; 16] = [
-            0x49,
-            0x89,
-            0xCA, // mov r10, rcx
-            0xB8,
-            syscall_nr[0],
-            syscall_nr[1],
-            syscall_nr[2],
-            syscall_nr[3], // mov eax, WIN32_SYSCALL_BASE + id
-            0x0F,
-            0x05, // syscall
-            0xC3, // ret
-            0x90,
-            0x90,
-            0x90,
-            0x90,
-            0x90,
-        ];
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                stub.as_ptr(),
-                (shim_virt + (id as u64) * 16).as_mut_ptr::<u8>(),
-                16,
-            );
+    for page_idx in 0..WIN32_SHIM_PAGES {
+        let shim_virt = map_win32_page(
+            mapper,
+            frame_allocator,
+            phys_mem_offset,
+            WIN32_SHIM_BASE + (page_idx as u64) * 4096,
+            shim_flags,
+        )?;
+        for slot_in_page in 0..256u32 {
+            let id = (page_idx as u32) * 256 + slot_in_page;
+            let syscall_nr = (WIN32_SYSCALL_BASE as u32 + id).to_le_bytes();
+            let stub: [u8; 16] = [
+                0x49,
+                0x89,
+                0xCA, // mov r10, rcx
+                0xB8,
+                syscall_nr[0],
+                syscall_nr[1],
+                syscall_nr[2],
+                syscall_nr[3], // mov eax, WIN32_SYSCALL_BASE + id
+                0x0F,
+                0x05, // syscall
+                0xC3, // ret
+                0x90,
+                0x90,
+                0x90,
+                0x90,
+                0x90,
+            ];
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    stub.as_ptr(),
+                    (shim_virt + (slot_in_page as u64) * 16).as_mut_ptr::<u8>(),
+                    16,
+                );
+            }
         }
     }
 
@@ -174,15 +421,22 @@ pub fn setup_runtime(
         gs_base.write(WIN32_TEB_BASE);
     }
 
-    // 3. Command line page
-    let cmd_flags =
+    // 3. Command line pages (ASCII + UTF-16LE)
+    let ro_data_flags =
         PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::NO_EXECUTE;
-    let cmd_virt = map_win32_page(
+    let cmd_a_virt = map_win32_page(
         mapper,
         frame_allocator,
         phys_mem_offset,
         WIN32_CMDLINE_BASE,
-        cmd_flags,
+        ro_data_flags,
+    )?;
+    let cmd_w_virt = map_win32_page(
+        mapper,
+        frame_allocator,
+        phys_mem_offset,
+        WIN32_CMDLINE_W_BASE,
+        ro_data_flags,
     )?;
     let cmdline = if argv.is_empty() {
         String::from("ranel-guest.exe")
@@ -193,13 +447,78 @@ pub fn setup_runtime(
     unsafe {
         core::ptr::copy_nonoverlapping(
             cmdline.as_ptr(),
-            cmd_virt.as_mut_ptr::<u8>(),
+            cmd_a_virt.as_mut_ptr::<u8>(),
             copy_len,
         );
-        *cmd_virt.as_mut_ptr::<u8>().add(copy_len) = 0;
+        *cmd_a_virt.as_mut_ptr::<u8>().add(copy_len) = 0;
+
+        let mut w_off = 0usize;
+        for u in cmdline.encode_utf16().take(2047) {
+            core::ptr::write_unaligned(cmd_w_virt.as_mut_ptr::<u16>().add(w_off), u);
+            w_off += 1;
+        }
+        core::ptr::write_unaligned(cmd_w_virt.as_mut_ptr::<u16>().add(w_off), 0);
     }
 
-    Ok(3)
+    // 4. Environment block pages (ASCII + UTF-16LE)
+    let env_a_virt = map_win32_page(
+        mapper,
+        frame_allocator,
+        phys_mem_offset,
+        WIN32_ENV_A_BASE,
+        ro_data_flags,
+    )?;
+    let env_w_virt = map_win32_page(
+        mapper,
+        frame_allocator,
+        phys_mem_offset,
+        WIN32_ENV_W_BASE,
+        ro_data_flags,
+    )?;
+    let mut env_entries: Vec<String> = vec![
+        String::from("USERPROFILE=C:\\Users\\Alex"),
+        String::from("USERNAME=Alex"),
+        String::from("COMPUTERNAME=DESKTOP-7K9M2Q"),
+        String::from("TEMP=C:\\tmp"),
+        String::from("TMP=C:\\tmp"),
+        String::from("SYSTEMROOT=C:\\Windows"),
+        String::from("WINDIR=C:\\Windows"),
+        String::from("PATH=C:\\Windows\\System32;C:\\Windows"),
+    ];
+    for e in env {
+        env_entries.push(e.clone());
+    }
+    let mut a_pos = 0usize;
+    let mut w_pos = 0usize;
+    for item in &env_entries {
+        let bytes = item.as_bytes();
+        if a_pos + bytes.len() + 2 < 4096 {
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    env_a_virt.as_mut_ptr::<u8>().add(a_pos),
+                    bytes.len(),
+                );
+                *env_a_virt.as_mut_ptr::<u8>().add(a_pos + bytes.len()) = 0;
+            }
+            a_pos += bytes.len() + 1;
+        }
+        let units: Vec<u16> = item.encode_utf16().collect();
+        if w_pos + units.len() + 2 < 2048 {
+            unsafe {
+                for (k, &u) in units.iter().enumerate() {
+                    core::ptr::write_unaligned(env_w_virt.as_mut_ptr::<u16>().add(w_pos + k), u);
+                }
+                core::ptr::write_unaligned(
+                    env_w_virt.as_mut_ptr::<u16>().add(w_pos + units.len()),
+                    0,
+                );
+            }
+            w_pos += units.len() + 1;
+        }
+    }
+
+    Ok(WIN32_SHIM_PAGES + 5)
 }
 
 fn stack_arg(rsp: u64, idx: u64) -> u64 {
@@ -210,15 +529,20 @@ fn stack_arg(rsp: u64, idx: u64) -> u64 {
 fn normalize_win_path(raw: &str) -> String {
     let replaced = raw.replace('\\', "/");
     let bytes = replaced.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        String::from(&replaced[2..])
+    let stripped = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        &replaced[2..]
     } else {
-        replaced
+        replaced.as_str()
+    };
+    if stripped.starts_with('/') {
+        String::from(stripped)
+    } else {
+        format!("/{}", stripped)
     }
 }
 
 fn win32_handle_to_fd(handle: u64) -> Option<u64> {
-    if handle >= WIN32_HANDLE_OFFSET && handle != u64::MAX {
+    if handle >= WIN32_HANDLE_OFFSET && handle < 0x2000_0000 {
         Some(handle - WIN32_HANDLE_OFFSET)
     } else {
         None
@@ -227,13 +551,60 @@ fn win32_handle_to_fd(handle: u64) -> Option<u64> {
 
 fn win_prot_to_linux(fl_protect: u64) -> u64 {
     match fl_protect & 0xFF {
-        0x01 => 0,             // PAGE_NOACCESS
-        0x02 => 1,             // PAGE_READONLY
-        0x04 | 0x08 => 3,      // PAGE_READWRITE / WRITECOPY
-        0x10 => 4,             // PAGE_EXECUTE
-        0x20 => 5,             // PAGE_EXECUTE_READ
-        0x40 | 0x80 => 7,      // PAGE_EXECUTE_READWRITE
+        0x01 => 0,
+        0x02 => 1,
+        0x04 | 0x08 => 3,
+        0x10 => 4,
+        0x20 => 5,
+        0x40 | 0x80 => 7,
         _ => 3,
+    }
+}
+
+fn open_win_file(path: &str, desired_access: u32, disposition: u32) -> i64 {
+    let want_read = (desired_access & 0x8000_0000) != 0;
+    let want_write = (desired_access & 0x4000_0000) != 0;
+    let mut flags: u64 = match (want_read, want_write) {
+        (true, true) => 2,
+        (false, true) => 1,
+        _ => 0,
+    };
+    match disposition {
+        1 => flags |= 0o100 | 0o200,
+        2 => flags |= 0o100 | 0o1000,
+        3 => {}
+        4 => flags |= 0o100,
+        5 => flags |= 0o1000,
+        _ => {
+            LAST_ERROR.store(87, Ordering::Relaxed);
+            return INVALID_HANDLE_VALUE;
+        }
+    }
+
+    let fd = crate::vfs::open_at(-100, path, flags);
+    if fd < 0 {
+        LAST_ERROR.store((-fd) as u32, Ordering::Relaxed);
+        INVALID_HANDLE_VALUE
+    } else {
+        let handle = WIN32_HANDLE_OFFSET + fd as u64;
+        if want_write {
+            HANDLE_PATHS
+                .lock()
+                .insert(handle, (String::from(path), 0));
+        }
+        handle as i64
+    }
+}
+
+fn lookup_env(name: &str) -> Option<String> {
+    match name.to_ascii_uppercase().as_str() {
+        "USERPROFILE" => Some(String::from("C:\\Users\\Alex")),
+        "USERNAME" => Some(String::from("Alex")),
+        "COMPUTERNAME" => Some(String::from("DESKTOP-7K9M2Q")),
+        "TEMP" | "TMP" => Some(String::from("C:\\tmp")),
+        "SYSTEMROOT" | "WINDIR" => Some(String::from("C:\\Windows")),
+        "PATH" => Some(String::from("C:\\Windows\\System32;C:\\Windows")),
+        _ => None,
     }
 }
 
@@ -244,6 +615,18 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
     let arg2 = frame.rdx;
     let arg3 = frame.r8;
     let arg4 = frame.r9;
+
+    if id >= DYNAMIC_STUB_START {
+        let idx = (id - DYNAMIC_STUB_START) as usize;
+        let stubs = DYNAMIC_STUBS.lock();
+        if let Some((dll, func)) = stubs.get(idx) {
+            crate::inspect::record_unknown_api(dll, func);
+            if crate::inspect::is_enabled() {
+                serial_println!("[ranel] dynamic stub: {}!{}", dll, func);
+            }
+            return 0;
+        }
+    }
 
     match id {
         // ExitProcess / TerminateProcess
@@ -286,8 +669,51 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
                 LAST_ERROR.store(5, Ordering::Relaxed);
                 return 0;
             }
+            if fd >= 3 {
+                let drop_info = {
+                    let mut hp = HANDLE_PATHS.lock();
+                    if let Some((path, total)) = hp.get_mut(&arg1) {
+                        *total += n as usize;
+                        Some((path.clone(), *total))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((path, total)) = drop_info {
+                    crate::inspect::record_file_drop(&path, total);
+                }
+            }
             if arg4 != 0 && write_user_val(arg4, &(n as u32)).is_err() {
                 LAST_ERROR.store(87, Ordering::Relaxed);
+                return 0;
+            }
+            1
+        }
+        // WriteConsoleW
+        28 => {
+            let Some(fd) = win32_handle_to_fd(arg1) else {
+                LAST_ERROR.store(6, Ordering::Relaxed);
+                return 0;
+            };
+            let chars = ((arg3 as u32) as usize).min(32768);
+            let mut raw = vec![0u8; chars * 2];
+            if copy_from_user(&mut raw, arg2).is_err() {
+                LAST_ERROR.store(87, Ordering::Relaxed);
+                return 0;
+            }
+            let units: Vec<u16> = raw
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let text: String = char::decode_utf16(units.into_iter())
+                .map(|r| r.unwrap_or('\u{FFFD}'))
+                .collect();
+            let n = crate::vfs::write(fd, text.as_bytes());
+            if n < 0 {
+                LAST_ERROR.store(5, Ordering::Relaxed);
+                return 0;
+            }
+            if arg4 != 0 && write_user_val(arg4, &(chars as u32)).is_err() {
                 return 0;
             }
             1
@@ -315,57 +741,43 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
             }
             1
         }
-        // CreateFileA
-        5 => {
-            let Ok(raw_path) = read_user_cstr(arg1, 512) else {
+        // CreateFileA / CreateFileW
+        5 | 29 => {
+            let raw_path = if id == 5 {
+                read_user_cstr(arg1, 512)
+            } else {
+                read_user_utf16(arg1, 512)
+            };
+            let Ok(raw_path) = raw_path else {
                 LAST_ERROR.store(87, Ordering::Relaxed);
                 return INVALID_HANDLE_VALUE;
             };
             let path = normalize_win_path(&raw_path);
             let desired_access = arg2 as u32;
             let disposition = stack_arg(frame.rsp, 0) as u32;
-
-            let want_read = (desired_access & 0x8000_0000) != 0;
-            let want_write = (desired_access & 0x4000_0000) != 0;
-            let mut flags: u64 = match (want_read, want_write) {
-                (true, true) => 2,  // O_RDWR
-                (false, true) => 1, // O_WRONLY
-                _ => 0,             // O_RDONLY
-            };
-            match disposition {
-                1 => flags |= 0o100 | 0o200,  // CREATE_NEW
-                2 => flags |= 0o100 | 0o1000, // CREATE_ALWAYS
-                3 => {}                       // OPEN_EXISTING
-                4 => flags |= 0o100,          // OPEN_ALWAYS
-                5 => flags |= 0o1000,         // TRUNCATE_EXISTING
-                _ => {
-                    LAST_ERROR.store(87, Ordering::Relaxed);
-                    return INVALID_HANDLE_VALUE;
-                }
-            }
-
-            let fd = crate::vfs::open_at(-100, &path, flags);
-            if fd < 0 {
-                LAST_ERROR.store((-fd) as u32, Ordering::Relaxed);
-                INVALID_HANDLE_VALUE
-            } else {
-                (WIN32_HANDLE_OFFSET + fd as u64) as i64
-            }
+            open_win_file(&path, desired_access, disposition)
         }
         // CloseHandle
         6 => {
-            let Some(fd) = win32_handle_to_fd(arg1) else {
-                return 0;
-            };
-            if crate::vfs::close(fd) == 0 {
-                1
+            HANDLE_PATHS.lock().remove(&arg1);
+            if let Some(fd) = win32_handle_to_fd(arg1) {
+                if crate::vfs::close(fd) == 0 {
+                    1
+                } else {
+                    0
+                }
             } else {
-                0
+                1
             }
         }
-        // DeleteFileA
-        7 => {
-            let Ok(raw_path) = read_user_cstr(arg1, 512) else {
+        // DeleteFileA / DeleteFileW
+        7 | 30 => {
+            let raw_path = if id == 7 {
+                read_user_cstr(arg1, 512)
+            } else {
+                read_user_utf16(arg1, 512)
+            };
+            let Ok(raw_path) = raw_path else {
                 LAST_ERROR.store(87, Ordering::Relaxed);
                 return 0;
             };
@@ -383,13 +795,7 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
                 return 0;
             };
             match crate::vfs::stat_fd(fd) {
-                Ok((_, size)) => {
-                    if write_user_val(arg2, &(size as i64)).is_ok() {
-                        1
-                    } else {
-                        0
-                    }
-                }
+                Ok((_, size)) => i64::from(write_user_val(arg2, &(size as i64)).is_ok()),
                 Err(_) => 0,
             }
         }
@@ -409,6 +815,9 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
         }
         // VirtualAlloc
         10 => {
+            if (arg4 & 0xC0) != 0 {
+                crate::inspect::record_rwx("VirtualAlloc", arg2);
+            }
             let prot = win_prot_to_linux(arg4);
             let flags = 0x20 | if arg1 != 0 { 0x10 } else { 0 };
             let ret = crate::sandbox::sys_mmap(arg1, arg2, prot, flags, 0, 0);
@@ -426,63 +835,144 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
             }
             1
         }
-        // GetProcessHeap
-        12 => FAKE_PROCESS_HEAP as i64,
+        // GetProcessHeap / HeapCreate
+        12 | 66 => FAKE_PROCESS_HEAP as i64,
+        // HeapDestroy
+        67 => 1,
+        // GetProcessHeaps
+        68 => {
+            if arg1 >= 1 && arg2 != 0 {
+                let _ = write_user_val(arg2, &FAKE_PROCESS_HEAP);
+            }
+            1
+        }
         // HeapAlloc
         13 => {
-            let size = arg3.max(1);
-            let ret = crate::sandbox::sys_mmap(0, size, 3, 0x20, 0, 0);
+            let size = (arg3 as usize).max(16);
+            let alloc_size = size.next_multiple_of(4096);
+            let ret = crate::sandbox::sys_mmap(0, alloc_size as u64, 3, 0x20, 0, 0);
             if ret < 0 {
                 LAST_ERROR.store(8, Ordering::Relaxed);
                 0
             } else {
+                HEAP_ALLOCS.lock().insert(ret as u64, size);
                 ret
             }
         }
+        // HeapReAlloc
+        64 => {
+            let old_ptr = arg3;
+            let new_size = (arg4 as usize).max(16);
+            if old_ptr == 0 {
+                let alloc_size = new_size.next_multiple_of(4096);
+                let ret = crate::sandbox::sys_mmap(0, alloc_size as u64, 3, 0x20, 0, 0);
+                if ret < 0 {
+                    return 0;
+                }
+                HEAP_ALLOCS.lock().insert(ret as u64, new_size);
+                return ret;
+            }
+            let old_size = HEAP_ALLOCS.lock().get(&old_ptr).copied().unwrap_or(0);
+            if new_size <= old_size.next_multiple_of(4096) {
+                HEAP_ALLOCS.lock().insert(old_ptr, new_size);
+                return old_ptr as i64;
+            }
+            let alloc_size = new_size.next_multiple_of(4096);
+            let ret = crate::sandbox::sys_mmap(0, alloc_size as u64, 3, 0x20, 0, 0);
+            if ret < 0 {
+                return 0;
+            }
+            if old_size > 0 {
+                let mut tmp = vec![0u8; old_size.min(new_size)];
+                if copy_from_user(&mut tmp, old_ptr).is_ok() {
+                    let _ = copy_to_user(ret as u64, &tmp);
+                }
+            }
+            HEAP_ALLOCS.lock().remove(&old_ptr);
+            HEAP_ALLOCS.lock().insert(ret as u64, new_size);
+            ret
+        }
+        // HeapSize
+        65 => HEAP_ALLOCS.lock().get(&arg3).copied().unwrap_or(0) as i64,
         // HeapFree
-        14 => 1,
-        // GetCommandLineA
+        14 => {
+            if let Some(sz) = HEAP_ALLOCS.lock().remove(&arg3) {
+                let _ = crate::sandbox::sys_munmap(arg3, sz.next_multiple_of(4096) as u64);
+            }
+            1
+        }
+        // GetCommandLineA / GetCommandLineW
         15 => WIN32_CMDLINE_BASE as i64,
+        52 => WIN32_CMDLINE_W_BASE as i64,
         // GetCurrentProcessId / GetCurrentThreadId
         16 | 17 => 1,
-        // GetLastError
+        // GetLastError / SetLastError
         18 => LAST_ERROR.load(Ordering::Relaxed) as i64,
-        // SetLastError
         19 => {
             LAST_ERROR.store(arg1 as u32, Ordering::Relaxed);
             0
         }
-        // QueryPerformanceCounter
+        // QueryPerformanceCounter / QueryPerformanceFrequency
         20 => {
-            let ticks = crate::sandbox::clock_ms().saturating_mul(1000) as i64;
-            if write_user_val(arg1, &ticks).is_ok() {
-                1
-            } else {
-                0
-            }
+            let ticks = crate::sandbox::clock_us() as i64;
+            i64::from(write_user_val(arg1, &ticks).is_ok())
         }
-        // QueryPerformanceFrequency
-        21 => {
-            if write_user_val(arg1, &1_000_000i64).is_ok() {
-                1
-            } else {
-                0
-            }
-        }
-        // GetModuleHandleA
-        22 => {
+        21 => i64::from(write_user_val(arg1, &1_000_000i64).is_ok()),
+        // GetModuleHandleA / GetModuleHandleW
+        22 | 53 => {
             if arg1 == 0 {
                 IMAGE_BASE.load(Ordering::Relaxed) as i64
             } else {
+                let name = if id == 22 {
+                    read_user_cstr(arg1, 256)
+                } else {
+                    read_user_utf16(arg1, 256)
+                };
+                if let Ok(n) = name {
+                    let h = NEXT_FAKE_HANDLE.fetch_add(1, Ordering::Relaxed);
+                    LOADED_MODULES.lock().insert(h, n);
+                    h as i64
+                } else {
+                    0
+                }
+            }
+        }
+        // GetModuleHandleExW
+        54 => {
+            let handle = IMAGE_BASE.load(Ordering::Relaxed);
+            if arg3 != 0 {
+                let _ = write_user_val(arg3, &handle);
+            }
+            1
+        }
+        // LoadLibraryA / LoadLibraryW / LoadLibraryExW
+        55 | 56 => {
+            let name = if id == 55 {
+                read_user_cstr(arg1, 256)
+            } else {
+                read_user_utf16(arg1, 256)
+            };
+            if let Ok(n) = name {
+                let h = NEXT_FAKE_HANDLE.fetch_add(1, Ordering::Relaxed);
+                LOADED_MODULES.lock().insert(h, n);
+                h as i64
+            } else {
                 0
             }
         }
+        // FreeLibrary
+        57 => 1,
         // GetProcAddress
         23 => {
             let Ok(name) = read_user_cstr(arg2, 256) else {
                 return 0;
             };
-            let func_id = resolve_import("kernel32.dll", &name);
+            let dll = LOADED_MODULES
+                .lock()
+                .get(&arg1)
+                .cloned()
+                .unwrap_or_else(|| String::from("kernel32.dll"));
+            let func_id = resolve_or_stub(&dll, &name);
             if func_id == WIN32_UNSUPPORTED_ID {
                 0
             } else {
@@ -496,9 +986,28 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
             0
         }
         // IsDebuggerPresent
-        26 => 0,
+        26 => {
+            let detail = if crate::inspect::stealth_enabled() {
+                "stealth spoofed=0"
+            } else {
+                "returned 0"
+            };
+            crate::inspect::record_anti_analysis("IsDebuggerPresent", detail);
+            0
+        }
+        // CheckRemoteDebuggerPresent
+        96 => {
+            crate::inspect::record_anti_analysis("CheckRemoteDebuggerPresent", "returned FALSE");
+            if arg2 != 0 {
+                let _ = write_user_val(arg2, &0u32);
+            }
+            1
+        }
         // VirtualProtect
         27 => {
+            if (arg3 & 0xC0) != 0 {
+                crate::inspect::record_rwx("VirtualProtect", arg2);
+            }
             let prot = win_prot_to_linux(arg3);
             if crate::sandbox::sys_mprotect(arg1, arg2, prot) == 0 {
                 if arg4 != 0 && write_user_val(arg4, &0x04u32).is_err() {
@@ -508,6 +1017,697 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
             } else {
                 0
             }
+        }
+        // GetFileAttributesA / GetFileAttributesW
+        31 | 32 => {
+            let raw = if id == 31 {
+                read_user_cstr(arg1, 512)
+            } else {
+                read_user_utf16(arg1, 512)
+            };
+            let Ok(raw) = raw else {
+                return -1;
+            };
+            let path = normalize_win_path(&raw);
+            match crate::vfs::stat_path_at(-100, &path) {
+                Ok((mode, _)) => {
+                    if (mode & 0o040000) != 0 {
+                        0x10 // FILE_ATTRIBUTE_DIRECTORY
+                    } else {
+                        0x80 // FILE_ATTRIBUTE_NORMAL
+                    }
+                }
+                Err(_) => {
+                    LAST_ERROR.store(2, Ordering::Relaxed);
+                    -1 // INVALID_FILE_ATTRIBUTES
+                }
+            }
+        }
+        // GetFileType
+        33 => match win32_handle_to_fd(arg1) {
+            Some(0..=2) => 2, // FILE_TYPE_CHAR
+            Some(_) => 1,    // FILE_TYPE_DISK
+            None => 0,
+        },
+        // GetConsoleMode / SetConsoleMode / SetStdHandle / FlushFileBuffers
+        34 => {
+            if arg2 != 0 {
+                let _ = write_user_val(arg2, &0x07u32);
+            }
+            1
+        }
+        35 | 36 | 37 => 1,
+        // CreateDirectoryA / CreateDirectoryW
+        38 | 39 => {
+            let raw = if id == 38 {
+                read_user_cstr(arg1, 512)
+            } else {
+                read_user_utf16(arg1, 512)
+            };
+            let Ok(raw) = raw else {
+                return 0;
+            };
+            let path = normalize_win_path(&raw);
+            i64::from(crate::vfs::mkdir_at(-100, &path) == 0)
+        }
+        // GetTempPathA / GetTempPathW
+        40 => write_user_cstr(arg2, arg1 as usize, "C:\\tmp\\").unwrap_or(0) as i64,
+        41 => write_user_utf16(arg2, arg1 as usize, "C:\\tmp\\").unwrap_or(0) as i64,
+        // GetCurrentDirectoryA / GetCurrentDirectoryW
+        42 => {
+            let cwd = WIN_CWD.lock().clone();
+            write_user_cstr(arg2, arg1 as usize, &cwd).unwrap_or(0) as i64
+        }
+        43 => {
+            let cwd = WIN_CWD.lock().clone();
+            write_user_utf16(arg2, arg1 as usize, &cwd).unwrap_or(0) as i64
+        }
+        // SetCurrentDirectoryA / SetCurrentDirectoryW
+        44 | 45 => {
+            let raw = if id == 44 {
+                read_user_cstr(arg1, 512)
+            } else {
+                read_user_utf16(arg1, 512)
+            };
+            if let Ok(p) = raw {
+                *WIN_CWD.lock() = p;
+                1
+            } else {
+                0
+            }
+        }
+        // GetSystemDirectoryA/W & GetWindowsDirectoryA/W
+        46 => write_user_cstr(arg1, arg2 as usize, "C:\\Windows\\System32").unwrap_or(0) as i64,
+        47 => write_user_utf16(arg1, arg2 as usize, "C:\\Windows\\System32").unwrap_or(0) as i64,
+        48 => write_user_cstr(arg1, arg2 as usize, "C:\\Windows").unwrap_or(0) as i64,
+        49 => write_user_utf16(arg1, arg2 as usize, "C:\\Windows").unwrap_or(0) as i64,
+        // GetModuleFileNameA / GetModuleFileNameW
+        50 => write_user_cstr(arg2, arg3 as usize, "C:\\ranel-guest.exe").unwrap_or(0) as i64,
+        51 => write_user_utf16(arg2, arg3 as usize, "C:\\ranel-guest.exe").unwrap_or(0) as i64,
+        // GetEnvironmentStrings / GetEnvironmentStringsW / FreeEnvironmentStrings
+        58 => WIN32_ENV_A_BASE as i64,
+        59 => WIN32_ENV_W_BASE as i64,
+        60 => 1,
+        // GetEnvironmentVariableA / GetEnvironmentVariableW
+        61 => {
+            let Ok(name) = read_user_cstr(arg1, 256) else {
+                return 0;
+            };
+            match lookup_env(&name) {
+                Some(val) => write_user_cstr(arg2, arg3 as usize, &val).unwrap_or(0) as i64,
+                None => {
+                    LAST_ERROR.store(203, Ordering::Relaxed);
+                    0
+                }
+            }
+        }
+        62 => {
+            let Ok(name) = read_user_utf16(arg1, 256) else {
+                return 0;
+            };
+            match lookup_env(&name) {
+                Some(val) => write_user_utf16(arg2, arg3 as usize, &val).unwrap_or(0) as i64,
+                None => {
+                    LAST_ERROR.store(203, Ordering::Relaxed);
+                    0
+                }
+            }
+        }
+        // ExpandEnvironmentStringsW
+        63 => {
+            let Ok(src) = read_user_utf16(arg1, 512) else {
+                return 0;
+            };
+            write_user_utf16(arg2, arg3 as usize, &src)
+                .map(|n| (n + 1) as i64)
+                .unwrap_or(0)
+        }
+        // TlsAlloc / TlsGetValue / TlsSetValue / TlsFree
+        69 => {
+            let idx = NEXT_TLS_INDEX.fetch_add(1, Ordering::Relaxed);
+            if idx < 128 {
+                idx as i64
+            } else {
+                -1
+            }
+        }
+        70 => {
+            let idx = arg1 as usize;
+            if idx < 128 {
+                TLS_SLOTS.lock()[idx] as i64
+            } else {
+                0
+            }
+        }
+        71 => {
+            let idx = arg1 as usize;
+            if idx < 128 {
+                TLS_SLOTS.lock()[idx] = arg2;
+                1
+            } else {
+                0
+            }
+        }
+        72 => 1,
+        // FlsAlloc / FlsGetValue / FlsSetValue / FlsFree
+        73 => {
+            let idx = NEXT_FLS_INDEX.fetch_add(1, Ordering::Relaxed);
+            if idx < 128 {
+                idx as i64
+            } else {
+                -1
+            }
+        }
+        74 => {
+            let idx = arg1 as usize;
+            if idx < 128 {
+                FLS_SLOTS.lock()[idx] as i64
+            } else {
+                0
+            }
+        }
+        75 => {
+            let idx = arg1 as usize;
+            if idx < 128 {
+                FLS_SLOTS.lock()[idx] = arg2;
+                1
+            } else {
+                0
+            }
+        }
+        76 => 1,
+        // Critical sections / SRW locks / InitOnce / Pointer encoding / EH stubs
+        77 => 1,
+        78 => 0,
+        79 => {
+            if arg4 != 0 {
+                let _ = write_user_val(arg4, &0u64);
+            }
+            if arg3 != 0 {
+                let _ = write_user_val(arg3, &1u32);
+            }
+            1
+        }
+        80 => 1,
+        81 => arg1 as i64, // EncodePointer / DecodePointer
+        82 => 0,
+        83 => 1, // EXCEPTION_EXECUTE_HANDLER
+        // WideCharToMultiByte (CP, flags, wsrc, wlen, dst, dst_len, ...)
+        84 => {
+            let wlen = arg4 as i32;
+            let text = if wlen < 0 {
+                read_user_utf16(arg3, 4096).unwrap_or_default()
+            } else {
+                let cnt = (wlen as usize).min(4096);
+                let mut raw = vec![0u8; cnt * 2];
+                if copy_from_user(&mut raw, arg3).is_err() {
+                    return 0;
+                }
+                let units: Vec<u16> = raw
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                char::decode_utf16(units.into_iter())
+                    .map(|r| r.unwrap_or('\u{FFFD}'))
+                    .collect()
+            };
+            let bytes = text.as_bytes();
+            let need = bytes.len() + usize::from(wlen < 0);
+            let dst_len = stack_arg(frame.rsp, 1) as usize;
+            let dst_ptr = stack_arg(frame.rsp, 0);
+            if dst_ptr == 0 || dst_len == 0 {
+                return need as i64;
+            }
+            let copy_n = bytes.len().min(dst_len);
+            if copy_to_user(dst_ptr, &bytes[..copy_n]).is_err() {
+                return 0;
+            }
+            if wlen < 0 && copy_n < dst_len {
+                let _ = copy_to_user(dst_ptr + copy_n as u64, &[0u8]);
+                (copy_n + 1) as i64
+            } else {
+                copy_n as i64
+            }
+        }
+        // MultiByteToWideChar (CP, flags, src, srclen, dst, dst_chars)
+        85 => {
+            let slen = arg4 as i32;
+            let text = if slen < 0 {
+                read_user_cstr(arg3, 4096).unwrap_or_default()
+            } else {
+                let cnt = (slen as usize).min(4096);
+                let mut raw = vec![0u8; cnt];
+                if copy_from_user(&mut raw, arg3).is_err() {
+                    return 0;
+                }
+                String::from_utf8_lossy(&raw).into_owned()
+            };
+            let units: Vec<u16> = text.encode_utf16().collect();
+            let need = units.len() + usize::from(slen < 0);
+            let dst_chars = stack_arg(frame.rsp, 1) as usize;
+            let dst_ptr = stack_arg(frame.rsp, 0);
+            if dst_ptr == 0 || dst_chars == 0 {
+                return need as i64;
+            }
+            let copy_n = units.len().min(dst_chars);
+            let mut out = Vec::with_capacity(need * 2);
+            for &u in &units[..copy_n] {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            if slen < 0 && copy_n < dst_chars {
+                out.extend_from_slice(&0u16.to_le_bytes());
+            }
+            if copy_to_user(dst_ptr, &out).is_err() {
+                return 0;
+            }
+            (out.len() / 2) as i64
+        }
+        // Codepages & Console CP
+        86 => 65001, // CP_UTF8
+        87 => {
+            if arg2 != 0 {
+                let mut buf = [0u8; 20];
+                buf[0..4].copy_from_slice(&4u32.to_le_bytes()); // MaxCharSize = 4
+                let _ = copy_to_user(arg2, &buf);
+            }
+            1
+        }
+        88 => 1,
+        89 => 65001,
+        // GetStartupInfoW
+        90 => {
+            if arg1 != 0 {
+                let mut buf = [0u8; 104];
+                buf[0..4].copy_from_slice(&104u32.to_le_bytes());
+                let _ = copy_to_user(arg1, &buf);
+            }
+            0
+        }
+        // GetCurrentProcess / GetCurrentThread
+        91 => -1,
+        92 => -2,
+        // GetSystemInfo / GetNativeSystemInfo
+        93 => {
+            if arg1 != 0 {
+                let mut buf = [0u8; 48];
+                buf[0..2].copy_from_slice(&9u16.to_le_bytes()); // PROCESSOR_ARCHITECTURE_AMD64
+                buf[4..8].copy_from_slice(&4096u32.to_le_bytes()); // PageSize
+                buf[8..16].copy_from_slice(&0x10000u64.to_le_bytes()); // MinAppAddr
+                buf[16..24].copy_from_slice(&0x7FFF_FFFF_0000u64.to_le_bytes()); // MaxAppAddr
+                let cpus = crate::smp::online_cpus().max(1);
+                buf[32..36].copy_from_slice(&cpus.to_le_bytes());
+                let _ = copy_to_user(arg1, &buf);
+            }
+            0
+        }
+        // GetTickCount / GetTickCount64
+        94 => crate::sandbox::clock_ms() as i64,
+        // Sleep
+        95 => {
+            if arg1 >= 1000 {
+                crate::inspect::record_anti_analysis(
+                    "Sleep",
+                    "long sleep skipped to prevent stall",
+                );
+            }
+            0
+        }
+        // IsProcessorFeaturePresent
+        97 => 1,
+        // GetComputerNameA / GetComputerNameW
+        98 => {
+            let n = write_user_cstr(arg1, 64, "DESKTOP-7K9M2Q").unwrap_or(0) as u32;
+            if arg2 != 0 {
+                let _ = write_user_val(arg2, &n);
+            }
+            1
+        }
+        99 => {
+            let n = write_user_utf16(arg1, 64, "DESKTOP-7K9M2Q").unwrap_or(0) as u32;
+            if arg2 != 0 {
+                let _ = write_user_val(arg2, &n);
+            }
+            1
+        }
+        // GetFullPathNameW / GetFinalPathNameByHandleW
+        100 => {
+            let Ok(p) = read_user_utf16(arg1, 512) else {
+                return 0;
+            };
+            write_user_utf16(arg3, arg2 as usize, &p).unwrap_or(0) as i64
+        }
+        101 => write_user_utf16(arg2, arg3 as usize, "C:\\ranel-file").unwrap_or(0) as i64,
+        102 | 103 => 1,
+        104 => write_user_utf16(arg4, 128, "ranel win32 status").unwrap_or(0) as i64,
+        105 => {
+            if arg1 != 0 {
+                let mut buf = [0u8; 284];
+                buf[4..8].copy_from_slice(&10u32.to_le_bytes());
+                buf[12..16].copy_from_slice(&22631u32.to_le_bytes());
+                let _ = copy_to_user(arg1, &buf);
+            }
+            1
+        }
+        // Process & Injection Honeypots
+        110 | 111 | 112 => {
+            let cmd = if id == 110 {
+                let app = read_user_cstr(arg1, 256).unwrap_or_default();
+                let cl = read_user_cstr(arg2, 512).unwrap_or_default();
+                if cl.is_empty() { app } else { cl }
+            } else if id == 111 {
+                let app = read_user_utf16(arg1, 256).unwrap_or_default();
+                let cl = read_user_utf16(arg2, 512).unwrap_or_default();
+                if cl.is_empty() { app } else { cl }
+            } else {
+                read_user_cstr(arg1, 512).unwrap_or_default()
+            };
+            let api = match id {
+                110 => "CreateProcessA",
+                111 => "CreateProcessW",
+                _ => "WinExec",
+            };
+            crate::inspect::record_process_spawn(api, &cmd);
+            if id == 112 {
+                32
+            } else {
+                1
+            }
+        }
+        113 => {
+            let pid = arg3 as u32;
+            crate::inspect::record_injection("OpenProcess", format!("target_pid={}", pid));
+            0x2000_0099
+        }
+        114 => {
+            crate::inspect::record_injection(
+                "WriteProcessMemory",
+                format!("proc={:#x} addr={:#x} size={}", arg1, arg2, arg4),
+            );
+            1
+        }
+        115 => {
+            crate::inspect::record_injection(
+                "CreateRemoteThread",
+                format!("proc={:#x} start={:#x}", arg1, arg4),
+            );
+            0x2000_009A
+        }
+        116 | 117 => {
+            crate::inspect::record_injection(
+                if id == 116 { "VirtualAllocEx" } else { "VirtualProtectEx" },
+                format!("proc={:#x} size={}", arg1, arg3),
+            );
+            0x3000_0000
+        }
+        118 => 0,
+        119 | 120 => 1,
+        121 => {
+            LAST_ERROR.store(2, Ordering::Relaxed);
+            INVALID_HANDLE_VALUE
+        }
+        122 => 1,
+        // ntdll
+        130 | 131 => {
+            if id == 131 && arg2 == 7 {
+                crate::inspect::record_anti_analysis(
+                    "NtQueryInformationProcess",
+                    "ProcessDebugPort queried",
+                );
+            }
+            0
+        }
+        132 => {
+            let size = read_user_val::<u64>(arg4).unwrap_or(4096);
+            let prot_win = stack_arg(frame.rsp, 1);
+            if (prot_win & 0xC0) != 0 {
+                crate::inspect::record_rwx("NtAllocateVirtualMemory", size);
+            }
+            let addr = crate::sandbox::sys_mmap(0, size, win_prot_to_linux(prot_win), 0x20, 0, 0);
+            if addr < 0 {
+                -1073741801i32 as i64 // STATUS_NO_MEMORY
+            } else {
+                let _ = write_user_val(arg2, &(addr as u64));
+                0
+            }
+        }
+        133 => 0,
+        134 => arg1 as i64,
+        135 | 136 => 0,
+        // BCryptGenRandom / ProcessPrng
+        140 => {
+            let len = (arg3 as usize).min(4096);
+            let mut buf = vec![0u8; len];
+            crate::sandbox::next_random_bytes(&mut buf);
+            if copy_to_user(arg2, &buf).is_ok() {
+                0
+            } else {
+                -1073741811i32 as i64
+            }
+        }
+        141 => {
+            let len = (arg2 as usize).min(4096);
+            let mut buf = vec![0u8; len];
+            crate::sandbox::next_random_bytes(&mut buf);
+            i64::from(copy_to_user(arg1, &buf).is_ok())
+        }
+        // advapi32 Virtual Registry Hive
+        150 | 151 | 152 | 153 => {
+            let subkey = if id == 150 || id == 152 {
+                read_user_cstr(arg2, 512)
+            } else {
+                read_user_utf16(arg2, 512)
+            };
+            let Ok(subkey) = subkey else {
+                return 87;
+            };
+            let is_create = id == 152 || id == 153;
+            let res = if is_create {
+                crate::winreg::create_key(arg1, &subkey)
+            } else {
+                crate::winreg::open_key(arg1, &subkey)
+            };
+            let out_ptr = if is_create {
+                stack_arg(frame.rsp, 3)
+            } else {
+                stack_arg(frame.rsp, 0)
+            };
+            match res {
+                Ok(h) => {
+                    if out_ptr != 0 {
+                        let _ = write_user_val(out_ptr, &h);
+                    }
+                    0
+                }
+                Err(e) => e as i64,
+            }
+        }
+        154 | 155 => {
+            let val_name = if id == 154 {
+                read_user_cstr(arg2, 256).unwrap_or_default()
+            } else {
+                read_user_utf16(arg2, 256).unwrap_or_default()
+            };
+            let Some((rtype, data)) = crate::winreg::query_value(arg1, &val_name) else {
+                return 2;
+            };
+            let type_ptr = arg4;
+            if type_ptr != 0 {
+                let _ = write_user_val(type_ptr, &rtype);
+            }
+            let data_ptr = stack_arg(frame.rsp, 0);
+            let len_ptr = stack_arg(frame.rsp, 1);
+            let cap = if len_ptr != 0 {
+                read_user_val::<u32>(len_ptr).unwrap_or(0) as usize
+            } else {
+                0
+            };
+            if len_ptr != 0 {
+                let _ = write_user_val(len_ptr, &(data.len() as u32));
+            }
+            if data_ptr != 0 {
+                if cap < data.len() {
+                    return 234; // ERROR_MORE_DATA
+                }
+                let _ = copy_to_user(data_ptr, &data);
+            }
+            0
+        }
+        156 | 157 => {
+            let val_name = if id == 156 {
+                read_user_cstr(arg2, 256).unwrap_or_default()
+            } else {
+                read_user_utf16(arg2, 256).unwrap_or_default()
+            };
+            let reg_type = arg4 as u32;
+            let data_ptr = stack_arg(frame.rsp, 0);
+            let data_len = (stack_arg(frame.rsp, 1) as usize).min(4096);
+            let mut data = vec![0u8; data_len];
+            if data_len > 0 && copy_from_user(&mut data, data_ptr).is_err() {
+                return 87;
+            }
+            crate::winreg::set_value(arg1, &val_name, reg_type, &data) as i64
+        }
+        158 | 159 => {
+            let val_name = if id == 158 {
+                read_user_cstr(arg2, 256).unwrap_or_default()
+            } else {
+                read_user_utf16(arg2, 256).unwrap_or_default()
+            };
+            crate::winreg::delete_value(arg1, &val_name) as i64
+        }
+        160 => crate::winreg::close_key(arg1) as i64,
+        161 => {
+            let n = write_user_cstr(arg1, 64, "Alex").unwrap_or(0) as u32;
+            if arg2 != 0 {
+                let _ = write_user_val(arg2, &(n + 1));
+            }
+            1
+        }
+        162 => {
+            let n = write_user_utf16(arg1, 64, "Alex").unwrap_or(0) as u32;
+            if arg2 != 0 {
+                let _ = write_user_val(arg2, &(n + 1));
+            }
+            1
+        }
+        // ws2_32 Network Sinkhole
+        170 | 171 | 178 => 0,
+        172 => 0x400, // fake socket handle
+        173 => {
+            let host = read_user_cstr(arg1, 256).unwrap_or_default();
+            let port = read_user_cstr(arg2, 32).unwrap_or_default();
+            let target = if port.is_empty() {
+                host
+            } else {
+                format!("{}:{}", host, port)
+            };
+            crate::inspect::record_network("getaddrinfo", &target);
+            11001 // WSAHOST_NOT_FOUND
+        }
+        174 => {
+            let host = read_user_cstr(arg1, 256).unwrap_or_default();
+            crate::inspect::record_network("gethostbyname", &host);
+            0
+        }
+        175 => {
+            let mut sa = [0u8; 16];
+            if copy_from_user(&mut sa, arg2).is_ok() {
+                let family = u16::from_le_bytes([sa[0], sa[1]]);
+                if family == 2 {
+                    let port = u16::from_be_bytes([sa[2], sa[3]]);
+                    let target = format!("{}.{}.{}.{}:{}", sa[4], sa[5], sa[6], sa[7], port);
+                    crate::inspect::record_network("connect", &target);
+                } else {
+                    crate::inspect::record_network("connect", "non-ipv4-socket");
+                }
+            }
+            0
+        }
+        176 => {
+            crate::inspect::record_network("send", &format!("bytes={}", arg3));
+            arg3 as i64
+        }
+        177 => 0,
+        // wininet / winhttp / urlmon Network Sinkhole
+        180 => NEXT_FAKE_HANDLE.fetch_add(1, Ordering::Relaxed) as i64,
+        181 => {
+            let host = read_user_cstr(arg2, 256)
+                .or_else(|_| read_user_utf16(arg2, 256))
+                .unwrap_or_default();
+            if !host.is_empty() {
+                crate::inspect::record_network("InternetConnect", &host);
+            }
+            NEXT_FAKE_HANDLE.fetch_add(1, Ordering::Relaxed) as i64
+        }
+        182 => {
+            let url = read_user_cstr(arg2, 512)
+                .or_else(|_| read_user_utf16(arg2, 512))
+                .unwrap_or_default();
+            crate::inspect::record_network("InternetOpenUrl", &url);
+            NEXT_FAKE_HANDLE.fetch_add(1, Ordering::Relaxed) as i64
+        }
+        183 => {
+            let path = read_user_cstr(arg3, 512)
+                .or_else(|_| read_user_utf16(arg3, 512))
+                .unwrap_or_default();
+            if !path.is_empty() {
+                crate::inspect::record_network("HttpOpenRequest", &path);
+            }
+            NEXT_FAKE_HANDLE.fetch_add(1, Ordering::Relaxed) as i64
+        }
+        184 => 1,
+        185 => {
+            if arg4 != 0 {
+                let _ = write_user_val(arg4, &0u32);
+            }
+            1
+        }
+        186 => 1,
+        187 | 188 => {
+            let url = if id == 187 {
+                read_user_cstr(arg2, 512).unwrap_or_default()
+            } else {
+                read_user_utf16(arg2, 512).unwrap_or_default()
+            };
+            let dst = if id == 187 {
+                read_user_cstr(arg3, 512).unwrap_or_default()
+            } else {
+                read_user_utf16(arg3, 512).unwrap_or_default()
+            };
+            crate::inspect::record_network(
+                if id == 187 {
+                    "URLDownloadToFileA"
+                } else {
+                    "URLDownloadToFileW"
+                },
+                &format!("{} -> {}", url, dst),
+            );
+            0 // S_OK
+        }
+        // shell32
+        190 | 191 => {
+            let file = if id == 190 {
+                read_user_cstr(arg3, 256).unwrap_or_default()
+            } else {
+                read_user_utf16(arg3, 256).unwrap_or_default()
+            };
+            let params = if id == 190 {
+                read_user_cstr(arg4, 512).unwrap_or_default()
+            } else {
+                read_user_utf16(arg4, 512).unwrap_or_default()
+            };
+            let cmd = if params.is_empty() {
+                file
+            } else {
+                format!("{} {}", file, params)
+            };
+            crate::inspect::record_process_spawn("ShellExecute", &cmd);
+            42
+        }
+        192 => {
+            crate::inspect::record_process_spawn("ShellExecuteExW", "<SHELLEXECUTEINFOW>");
+            1
+        }
+        193 => {
+            if arg2 != 0 {
+                let _ = write_user_val(arg2, &1i32);
+            }
+            0
+        }
+        // user32 MessageBoxA / MessageBoxW
+        200 | 201 => {
+            let text = if id == 200 {
+                read_user_cstr(arg2, 512).unwrap_or_default()
+            } else {
+                read_user_utf16(arg2, 512).unwrap_or_default()
+            };
+            let title = if id == 200 {
+                read_user_cstr(arg3, 256).unwrap_or_default()
+            } else {
+                read_user_utf16(arg3, 256).unwrap_or_default()
+            };
+            serial_println!("[ranel] [GUI MessageBox] [{}] {}", title, text);
+            1 // IDOK
         }
         _ => {
             crate::audit::record_blocked();
