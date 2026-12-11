@@ -722,10 +722,10 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         SYS_UMASK => PROCESS_UMASK.swap((arg1 as u32) & 0o777, Ordering::Relaxed) as i64,
         SYS_GETTIMEOFDAY => {
             if arg1 != 0 {
-                let ms = crate::sandbox::clock_ms();
+                let us = crate::sandbox::clock_us();
                 let tv = TimeVal {
-                    tv_sec: (ms / 1000) as i64,
-                    tv_usec: ((ms % 1000) * 1000) as i64,
+                    tv_sec: (us / 1_000_000) as i64,
+                    tv_usec: (us % 1_000_000) as i64,
                 };
                 match write_user_val(arg1, &tv) {
                     Ok(()) => 0,
@@ -797,10 +797,10 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
             }
         }
         SYS_CLOCK_GETTIME => {
-            let ms = crate::sandbox::clock_ms();
+            let us = crate::sandbox::clock_us();
             let ts = TimeSpec {
-                tv_sec: (ms / 1000) as i64,
-                tv_nsec: ((ms % 1000) * 1_000_000) as i64,
+                tv_sec: (us / 1_000_000) as i64,
+                tv_nsec: ((us % 1_000_000) * 1_000) as i64,
             };
             match write_user_val(arg2, &ts) {
                 Ok(()) => 0,

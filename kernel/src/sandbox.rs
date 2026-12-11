@@ -74,6 +74,14 @@ pub fn clock_ms() -> u64 {
     }
 }
 
+pub fn clock_us() -> u64 {
+    if DETERMINISTIC.load(Ordering::Relaxed) {
+        DET_CLOCK_MS.fetch_add(1, Ordering::Relaxed).saturating_mul(1000)
+    } else {
+        crate::timer::elapsed_us()
+    }
+}
+
 pub struct MountedFile<'a> {
     pub guest_path: String,
     pub data: &'a [u8],
