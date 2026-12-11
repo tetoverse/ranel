@@ -21,6 +21,9 @@ pub const FLAG_POLICY_STRICT: u64 = 1 << 1;
 pub const FLAG_POLICY_READONLY: u64 = 1 << 2;
 pub const FLAG_NO_RWX: u64 = 1 << 3;
 pub const FLAG_AUDIT: u64 = 1 << 4;
+pub const FLAG_INSPECT: u64 = 1 << 5;
+pub const FLAG_ALLOW_UNKNOWN_APIS: u64 = 1 << 6;
+pub const FLAG_STEALTH: u64 = 1 << 7;
 
 pub const GUEST_BRK_MIN_BASE: u64 = 0x0000_0000_1000_0000;
 const GUEST_BRK_MAX_LIMIT: u64 = 0x0000_0000_2000_0000;
@@ -95,6 +98,9 @@ pub struct SandboxConfig<'a> {
     pub policy: SyscallPolicy,
     pub no_rwx: bool,
     pub audit: bool,
+    pub inspect: bool,
+    pub allow_unknown_apis: bool,
+    pub stealth: bool,
     pub elf_bytes: &'a [u8],
     pub stdin_bytes: &'a [u8],
     pub argv: Vec<String>,
@@ -261,6 +267,9 @@ pub fn parse_ramdisk(ramdisk: &[u8]) -> Result<SandboxConfig<'_>, &'static str> 
             policy,
             no_rwx: (flags & FLAG_NO_RWX) != 0,
             audit: (flags & FLAG_AUDIT) != 0,
+            inspect: (flags & FLAG_INSPECT) != 0,
+            allow_unknown_apis: (flags & FLAG_ALLOW_UNKNOWN_APIS) != 0,
+            stealth: (flags & FLAG_STEALTH) != 0,
             elf_bytes,
             stdin_bytes,
             argv,
