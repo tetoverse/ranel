@@ -9,8 +9,8 @@ It builds and runs natively on Windows (without WSL) as well as Linux.
 ```text
 +-------------------------------------------------------------------+
 | Host CLI (ranel-cli)                                              |
-|  - Parses --ram, --timeout, --verbose                             |
-|  - Packages guest binary + 32-byte RNL1 config header as ramdisk  |
+|  - Parses --ram, --timeout, --env, --mount, --output, --stdin       |
+|  - Packages guest binary + RNL2 config/mounts/stdin into ramdisk    |
 |  - Builds BIOS boot image (bootloader crate) and spawns QEMU      |
 +---------------------------------+---------------------------------+
                                   | -serial stdio / isa-debug-exit (0xf4)
@@ -21,7 +21,7 @@ It builds and runs natively on Windows (without WSL) as well as Linux.
 |   - GDT/TSS (RSP0 privilege stack + Double Fault IST)             |
 |   - IDT exception handlers (#PF, #GP, #DE, #UD, #DF)              |
 |   - 8259 PIC + 100 Hz PIT hardware timer (--timeout)              |
-|   - 4-level paging (OffsetPageTable) + 4 MiB kernel heap          |
+|   - 4-level paging (OffsetPageTable) + 8 MiB kernel heap          |
 |   - ELF64 loader (W^X segments, PIE + ET_EXEC)                    |
 |   - syscall/sysretq gate + RAM-only tmpfs + brk/mmap accounting   |
 |                                 |                                 |
@@ -39,7 +39,8 @@ It builds and runs natively on Windows (without WSL) as well as Linux.
 - **Hard Resource Limits:**
   - `--timeout <duration>`: Enforced in hardware via 100 Hz PIT timer interrupts (preempts tight infinite loops in Ring 3).
   - `--ram <size>`: Enforced across ELF segment pages, the 256 KiB user stack, `brk`, anonymous `mmap`, and `tmpfs` file storage.
-- **RAM-Only `tmpfs`:** File operations (`openat`, `read`, `write`, `lseek`, `close`, `fstat`, `newfstatat`, `unlinkat`) operate exclusively inside kernel memory and vanish on VM exit.
+- **RAM-Only `tmpfs` & Host I/O:** File operations (`openat`, `read`, `write`, `lseek`, `close`, `fstat`, `newfstatat`, `unlinkat`) operate exclusively inside kernel memory and vanish on VM exit. Host files/directories can be injected via `--mount host:/guest[:ro|:rw]`, piped or file `stdin` forwarded to `fd 0`, guest `argv`/`--env` passed on the startup stack, and generated files exported via `--output /guest:host`.
+- **Deterministic Execution:** `--deterministic` fixes `AT_RANDOM`, `getrandom`, and monotonic `clock_gettime` for reproducible runs.
 - **Clean CLI Output:** Suppresses bootloader and kernel diagnostic logs by default, printing only guest stdout/stderr and a one-line exit summary. Pass `--verbose` for full boot diagnostics.
 
 ## Quick Start
@@ -75,15 +76,20 @@ cargo run -- run path\to\binary --ram 16M --timeout 3s
 
 ```text
 Usage:
-	ranel [demo] [--ram <size>] [--timeout <duration>] [--verbose]
-	ranel std-demo [--ram <size>] [--timeout <duration>] [--verbose]
-	ranel run <path-to-elf> [--ram <size>] [--timeout <duration>] [--verbose]
+	ranel [demo] [options] [-- <guest-args>...]
+	ranel std-demo [options] [-- <guest-args>...]
+	ranel run <path-to-elf> [options] [-- <guest-args>...]
 
 Options:
-	--ram <size>         Guest RAM limit (e.g. 512K, 16M; default: 16M)
-	--timeout <duration> Guest timeout (e.g. 500ms, 5s; default: 5s)
-	-v, --verbose        Show bootloader and kernel diagnostic logs
-	-h, --help           Show this help message
+	--ram <size>              Guest RAM limit (e.g. 512K, 16M; default: 16M)
+	--timeout <duration>      Guest timeout (e.g. 500ms, 5s; default: 5s)
+	--env KEY=VAL             Set guest environment variable (repeatable)
+	--mount host:/guest[:ro]  Mount host file or directory (default: ro)
+	--output /guest:host      Export guest file to host path after exit
+	--stdin <file|->          Provide file or piped stdin ('-') as guest stdin
+	--deterministic           Fixed random seed and monotonic clock
+	-v, --verbose             Show bootloader and kernel diagnostic logs
+	-h, --help                Show this help message
 ```
 
 ### Security & Resource Limit Test Guests
@@ -123,7 +129,7 @@ cargo run -- run target\x86_64-unknown-none\debug\ranel-guest-fault
 | Guest `mmap` region | `0x0000_0000_2000_0000 .. 0x0000_0000_6000_0000` | Anonymous `SYS_MMAP` bump region |
 | Guest user stack | `0x0000_0000_6FFC_0000 .. 0x0000_0000_7000_0000` | 256 KiB stack (`RSP` top at `0x7000_0000`) |
 | User address ceiling | `0x0000_0080_0000_0000` | Upper bound enforced on all user pointers |
-| Kernel heap | `0x0000_4444_4444_0000 .. +4 MiB` | Ring 0 allocator (`tmpfs`, kernel structures) |
+| Kernel heap | `0x0000_4444_4444_0000 .. +8 MiB` | Ring 0 allocator (`tmpfs`, mounts, kernel structures) |
 
 ## Implemented Linux `x86_64` Syscalls
 
@@ -147,13 +153,13 @@ Unsupported syscalls are logged in `--verbose` mode and return `-ENOSYS` (`-38`)
     ├── fault/                # Privileged hlt isolation test (#GP)
     ├── loop/                 # Infinite loop timeout test
     ├── oom/                  # sys_brk RAM exhaustion test
-    └── std-app/              # Full Rust std + tmpfs musl test binary
+    ├── std-app/              # Full Rust std + tmpfs musl test binary
+    └── phase5-test/          # argv, env, stdin, mount, output, deterministic test
 ```
 
 ## Current Limitations
 
 - **Single-process, static binaries only:** No `fork`/`clone` scheduler, no dynamic linker (`ld-linux`), and no shared `.so` loading.
-- **No host I/O forwarding yet:** No `stdin` forwarding or host directory mounting (`--mount`).
 - **No networking:** Network syscalls are unimplemented by design; opt-in VirtIO networking is planned for a later phase.
 - **No Windows PE (`.exe`) support yet:** Only Linux ELF64 binaries are loaded; PE32+ + minimal Win32 shim support is scoped in [ROADMAP.md](ROADMAP.md).
 - **Software emulation:** QEMU currently launches with TCG (`-accel` auto-detection for WHPX/KVM is planned).

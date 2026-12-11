@@ -46,15 +46,15 @@ This document tracks the technical architecture and milestone plan for `ranel` f
 
 ---
 
-## Phase 5: Host I/O, File Injection & Deterministic Execution
+## Phase 5: Host I/O, File Injection & Deterministic Execution [Completed]
 
 Make `ranel` practical for CLI pipelines, automated grading, and AI tool execution:
 
-- [ ] **Guest CLI Args & Environment:** Extend `RNL1` header (`RNL2`) to pass custom `argv` (`ranel run ./app -- arg1 arg2`) and `--env KEY=VAL` into the Ring 3 startup stack.
-- [ ] **Host `stdin` Forwarding:** Bidirectional serial or VirtIO-console stream so piped input (`echo "data" | ranel run ./parser`) reaches guest `fd 0` (`SYS_READ`).
-- [ ] **Read-Only Host File Injection (`--mount`):** Bundle host files/directories (`--mount ./input:/data:ro`) into an embedded `tar`/`cpio` archive inside the ramdisk and expose them read-only in `vfs.rs`.
-- [ ] **Artifact Extraction (`--output`):** Structured host-guest channel or post-exit ramdisk inspection to export generated files (`--output /tmp/out.json:./out.json`) without exposing host paths to the guest.
-- [ ] **Deterministic Mode (`--deterministic`):** Fixed seed for `AT_RANDOM` / `getrandom`, deterministic monotonic clock advancing by virtual ticks instead of wall time, and fixed `rdtsc` behavior where supported.
+- [x] **Guest CLI Args & Environment:** Extend `RNL1` header (`RNL2`) to pass custom `argv` (`ranel run ./app -- arg1 arg2`) and `--env KEY=VAL` into the Ring 3 startup stack.
+- [x] **Host `stdin` Forwarding:** Forward piped host stdin (`--stdin -`) or `--stdin <file>` into guest `fd 0` (`SYS_READ`).
+- [x] **Read-Only Host File Injection (`--mount`):** Bundle host files/directories (`--mount ./input:/data:ro`) into the `RNL2` ramdisk and enforce read-only protection (`-EROFS`) in `vfs.rs`.
+- [x] **Artifact Extraction (`--output`):** Structured serial framing (`---RANEL-EXPORT-*---`) to export generated sandbox files (`--output /tmp/out.json:./out.json`) to the host after guest exit.
+- [x] **Deterministic Mode (`--deterministic`):** Fixed seed for `AT_RANDOM` / `getrandom` and deterministic monotonic clock.
 
 ## Phase 6: Extended Linux ABI (BusyBox, Go, C/musl & Embedded Runtimes)
 
