@@ -7,6 +7,17 @@ use std::process::{Command, ExitCode, Stdio};
 const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_RAM_LIMIT_BYTES: u64 = 16 * 1024 * 1024;
 const FLAG_DETERMINISTIC: u64 = 1 << 0;
+const FLAG_POLICY_STRICT: u64 = 1 << 1;
+const FLAG_POLICY_READONLY: u64 = 1 << 2;
+const FLAG_NO_RWX: u64 = 1 << 3;
+const FLAG_AUDIT: u64 = 1 << 4;
+
+#[derive(Clone, Copy)]
+enum PolicyArg {
+    Default,
+    Strict,
+    ReadOnly,
+}
 
 enum Mode {
     Demo,
@@ -39,6 +50,9 @@ struct CliOptions {
     verbose: bool,
     help: bool,
     deterministic: bool,
+    policy: PolicyArg,
+    no_rwx: bool,
+    audit_json: Option<PathBuf>,
     stdin_file: Option<PathBuf>,
     env: Vec<String>,
     mounts: Vec<MountSpec>,
@@ -172,6 +186,9 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
     let mut verbose = false;
     let mut help = false;
     let mut deterministic = false;
+    let mut policy = PolicyArg::Default;
+    let mut no_rwx = false;
+    let mut audit_json = None;
     let mut stdin_file = None;
     let mut env = Vec::new();
     let mut mounts = Vec::new();
@@ -199,6 +216,37 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
         }
         if arg == "--deterministic" {
             deterministic = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--no-rwx" {
+            no_rwx = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--policy" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or("--policy requires default|strict|readonly")?;
+            policy = parse_policy(val)?;
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--policy=") {
+            policy = parse_policy(val)?;
+            i += 1;
+            continue;
+        }
+        if arg == "--audit-json" {
+            i += 1;
+            let val = args.get(i).ok_or("--audit-json requires <file|->")?;
+            audit_json = Some(PathBuf::from(val));
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--audit-json=") {
+            audit_json = Some(PathBuf::from(val));
             i += 1;
             continue;
         }
@@ -330,12 +378,24 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
         verbose,
         help,
         deterministic,
+        policy,
+        no_rwx,
+        audit_json,
         stdin_file,
         env,
         mounts,
         outputs,
         guest_args,
     })
+}
+
+fn parse_policy(s: &str) -> Result<PolicyArg, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "default" => Ok(PolicyArg::Default),
+        "strict" => Ok(PolicyArg::Strict),
+        "readonly" => Ok(PolicyArg::ReadOnly),
+        _ => Err(format!("invalid --policy '{}' (expected default|strict|readonly)", s)),
+    }
 }
 
 fn print_usage() {
@@ -356,6 +416,9 @@ fn print_usage() {
          \t--output /guest:host      Export guest file to host path after exit\n\
          \t--stdin <file|->          Provide file or piped stdin ('-') as guest stdin\n\
          \t--deterministic           Fixed random seed and monotonic clock\n\
+         \t--policy <mode>           Syscall policy: default, strict, readonly\n\
+         \t--no-rwx                  Reject simultaneous PROT_WRITE | PROT_EXEC\n\
+         \t--audit-json <file|->     Emit structured JSON execution audit\n\
          \t-v, --verbose             Show bootloader and kernel diagnostic logs\n\
          \t-h, --help                Show this help message"
     );
@@ -433,7 +496,7 @@ fn push_meta_str(meta: &mut Vec<u8>, s: &str) {
 fn build_rnl2_payload(
     timeout_ms: u64,
     ram_limit_bytes: u64,
-    deterministic: bool,
+    flags: u64,
     elf_bytes: &[u8],
     stdin_bytes: &[u8],
     argv: &[String],
@@ -462,7 +525,6 @@ fn build_rnl2_payload(
         push_meta_str(&mut meta, ex);
     }
 
-    let flags = if deterministic { FLAG_DETERMINISTIC } else { 0 };
     let mut payload = Vec::with_capacity(64 + elf_bytes.len() + stdin_bytes.len() + meta.len());
     payload.extend_from_slice(b"RNL2");
     payload.extend_from_slice(&2u32.to_le_bytes());
@@ -628,11 +690,27 @@ fn main() -> ExitCode {
         return code;
     }
 
+    let mut rnl_flags = 0u64;
+    if opts.deterministic {
+        rnl_flags |= FLAG_DETERMINISTIC;
+    }
+    match opts.policy {
+        PolicyArg::Default => {}
+        PolicyArg::Strict => rnl_flags |= FLAG_POLICY_STRICT,
+        PolicyArg::ReadOnly => rnl_flags |= FLAG_POLICY_READONLY,
+    }
+    if opts.no_rwx {
+        rnl_flags |= FLAG_NO_RWX;
+    }
+    if opts.audit_json.is_some() {
+        rnl_flags |= FLAG_AUDIT;
+    }
+
     let elf_bytes = fs::read(&guest_path).expect("failed to read guest ELF");
     let payload = build_rnl2_payload(
         opts.timeout_ms,
         opts.ram_limit_bytes,
-        opts.deterministic,
+        rnl_flags,
         &elf_bytes,
         &stdin_bytes,
         &argv,
@@ -676,6 +754,8 @@ fn main() -> ExitCode {
 
     let mut child = Command::new(&qemu)
         .args([
+            "-cpu",
+            "max",
             "-m",
             &format!("{}M", vm_ram_mib),
             "-drive",
@@ -698,6 +778,7 @@ fn main() -> ExitCode {
     let mut guest_started = false;
     let mut exit_stats: Option<String> = None;
     let mut active_export: Option<(String, Vec<u8>)> = None;
+    let mut audit_json_line: Option<String> = None;
 
     loop {
         line_buf.clear();
@@ -716,7 +797,18 @@ fn main() -> ExitCode {
             if let Some((path, _len)) = rest.rsplit_once(' ') {
                 active_export = Some((path.to_string(), Vec::new()));
             }
+            if let Some(json_payload) = line
+            .strip_prefix("---RANEL-AUDIT-JSON ")
+            .and_then(|s| s.strip_suffix("---"))
+        {
+            audit_json_line = Some(json_payload.to_string());
             if opts.verbose {
+                println!("{}", line);
+            }
+            continue;
+        }
+
+        if opts.verbose {
                 println!("{}", line);
             }
             continue;
@@ -730,7 +822,18 @@ fn main() -> ExitCode {
                     eprintln!("[ranel] export decode error: {}", e);
                 }
             }
+            if let Some(json_payload) = line
+            .strip_prefix("---RANEL-AUDIT-JSON ")
+            .and_then(|s| s.strip_suffix("---"))
+        {
+            audit_json_line = Some(json_payload.to_string());
             if opts.verbose {
+                println!("{}", line);
+            }
+            continue;
+        }
+
+        if opts.verbose {
                 println!("{}", line);
             }
             continue;
@@ -750,7 +853,18 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            if let Some(json_payload) = line
+            .strip_prefix("---RANEL-AUDIT-JSON ")
+            .and_then(|s| s.strip_suffix("---"))
+        {
+            audit_json_line = Some(json_payload.to_string());
             if opts.verbose {
+                println!("{}", line);
+            }
+            continue;
+        }
+
+        if opts.verbose {
                 println!("{}", line);
             }
             continue;
@@ -760,6 +874,28 @@ fn main() -> ExitCode {
             .and_then(|s| s.strip_suffix("---"))
         {
             eprintln!("[ranel] warning: --output file not found in sandbox: {}", missing_path);
+            if let Some(json_payload) = line
+            .strip_prefix("---RANEL-AUDIT-JSON ")
+            .and_then(|s| s.strip_suffix("---"))
+        {
+            audit_json_line = Some(json_payload.to_string());
+            if opts.verbose {
+                println!("{}", line);
+            }
+            continue;
+        }
+
+        if opts.verbose {
+                println!("{}", line);
+            }
+            continue;
+        }
+
+        if let Some(json_payload) = line
+            .strip_prefix("---RANEL-AUDIT-JSON ")
+            .and_then(|s| s.strip_suffix("---"))
+        {
+            audit_json_line = Some(json_payload.to_string());
             if opts.verbose {
                 println!("{}", line);
             }
@@ -794,6 +930,23 @@ fn main() -> ExitCode {
     }
 
     let qemu_status = child.wait().expect("failed waiting for QEMU");
+    if let (Some(ref target_path), Some(ref json_str)) = (&opts.audit_json, &audit_json_line) {
+        if target_path == Path::new("-") {
+            println!("[ranel] audit: {}", json_str);
+        } else {
+            let resolved = resolve_path(target_path);
+            if let Some(parent) = resolved.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if let Err(e) = fs::write(&resolved, format!("{}\n", json_str)) {
+                eprintln!(
+                    "[ranel] failed to write --audit-json {}: {}",
+                    resolved.display(),
+                    e
+                );
+            }
+        }
+    }
     let stats_suffix = exit_stats
         .as_deref()
         .map(|s| format!(" {}", s))
