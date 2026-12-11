@@ -81,19 +81,19 @@ Support standalone Windows console executables alongside Linux ELF64 binaries:
   - Process/System: `GetCommandLineA`, `GetModuleHandleA`, `GetProcAddress`, `QueryPerformanceCounter`, `QueryPerformanceFrequency`, `GetSystemTimeAsFileTime`, `GetCurrentProcessId`, `GetCurrentThreadId`, `ExitProcess`, `TerminateProcess`, `GetLastError`, `SetLastError`, `IsDebuggerPresent`.
 - [x] **Verification Guest:** Compile a standalone Windows console `.exe` (`guests/win-hello`) and execute it under `--ram` and `--timeout` guards (`ranel win-demo`).
 
-## Phase 8: Security Hardening & Kernel Self-Defense
+## Phase 8: Security Hardening & Kernel Self-Defense [Completed]
 
 Harden the Ring 0 / Ring 3 boundary against malicious guest binaries:
 
-- [ ] **Hardware `SMEP` & `SMAP`:** Enable `CR4.SMEP` (prevent Ring 0 from executing user pages) and `CR4.SMAP` (prevent accidental Ring 0 reads/writes of user pages outside explicit `stac`/`clac` sections).
-- [ ] **Fault-Safe User Copy (`copy_from_user` / `copy_to_user`):** Replace direct user pointer dereferences in `syscall.rs` with an assembly copy routine registered in an exception fixup table so an unmapped or guard-page pointer passed to a syscall cleanly returns `-EFAULT` instead of triggering a Ring 0 `#PF`.
-- [ ] **Stack Guard Pages:** Leave an unmapped 4 KiB guard page immediately below the user stack bottom and around kernel stacks to catch stack overflows deterministically.
-- [ ] **Syscall Policy Profiles (`--policy`):** Configurable capability profiles:
+- [x] **Hardware `SMEP` & `SMAP`:** Enable `CR4.SMEP` (prevent Ring 0 from executing user pages) and `CR4.SMAP` (prevent accidental Ring 0 reads/writes of user pages outside explicit `stac`/`clac` sections).
+- [x] **Fault-Safe User Copy (`copy_from_user` / `copy_to_user`):** Replace direct user pointer dereferences in `syscall.rs`, `signal.rs`, and `win32.rs` with an assembly copy routine (`kernel/src/usercopy.rs`) registered in the `#PF` fixup handler so an unmapped or guard-page pointer passed to a syscall cleanly returns `-EFAULT` instead of triggering a Ring 0 `#PF`.
+- [x] **Stack Guard Pages:** Leave an unmapped 4 KiB guard page immediately below the user stack bottom and classify guard-page faults as `Stack Overflow` (`exit 139`).
+- [x] **Syscall Policy Profiles (`--policy`):** Configurable capability profiles:
   - `strict`: stdout/stderr + memory allocation only (no filesystem writes or `PROT_EXEC` mmap).
   - `default`: RAM `tmpfs` + standard static binary syscalls.
   - `readonly`: `tmpfs` writes disabled (`-EROFS`).
-- [ ] **Strict `W^X` Enforcement (`--no-rwx`):** Reject `mmap`/`mprotect` requests combining `PROT_WRITE` and `PROT_EXEC` with `-EACCES`.
-- [ ] **Structured Audit Trail (`--audit-json`):** Emit machine-readable JSON telemetry (syscalls invoked/blocked, peak mapped RAM, `tmpfs` bytes written, fault address/reason, elapsed time) for malware triage and CI grading.
+- [x] **Strict `W^X` Enforcement (`--no-rwx`):** Reject `mmap`/`mprotect` requests combining `PROT_WRITE` and `PROT_EXEC` with `-EACCES`.
+- [x] **Structured Audit Trail (`--audit-json`):** Emit machine-readable JSON telemetry (syscalls invoked/blocked, policy denials, peak mapped RAM, `tmpfs` bytes written, `SMEP`/`SMAP` status, fault address/reason, elapsed time).
 
 ## Phase 9: Performance, Hardware Virtualization & Sub-10ms Cold Start
 
