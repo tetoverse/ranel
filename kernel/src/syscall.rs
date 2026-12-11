@@ -1,12 +1,13 @@
-use alloc::string::String;
+use alloc::vec;
 use core::arch::global_asm;
 use x86_64::registers::model_specific::{Efer, EferFlags, LStar, Msr, SFMask, Star};
 use x86_64::registers::rflags::RFlags;
 use x86_64::VirtAddr;
 
 use crate::gdt;
-use crate::qemu::{exit_qemu, QemuExitCode};
+use crate::qemu::QemuExitCode;
 use crate::serial_println;
+use crate::usercopy::{copy_from_user, copy_to_user, read_user_cstr, read_user_val, write_user_val};
 
 pub const USER_ADDR_MIN: u64 = 0x1000;
 pub const USER_ADDR_MAX: u64 = 0x0000_0080_0000_0000;
@@ -94,11 +95,9 @@ const F_SETFL: u64 = 4;
 const F_DUPFD_CLOEXEC: u64 = 1030;
 
 const ESRCH: i64 = -3;
-const EFAULT: i64 = -14;
 const EINVAL: i64 = -22;
 const ENOTTY: i64 = -25;
 const ENOSYS: i64 = -38;
-const ENAMETOOLONG: i64 = -36;
 const ERANGE: i64 = -34;
 
 #[repr(C)]
@@ -120,6 +119,35 @@ pub struct SyscallFrame {
     pub rcx: u64,
     pub r11: u64,
     pub rsp: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IoVec {
+    base: u64,
+    len: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TimeSpec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct EpollEvent {
+    events: u32,
+    data: u64,
 }
 
 #[no_mangle]
@@ -189,43 +217,10 @@ pub fn init() {
     let (ucode, udata) = gdt::user_selectors();
     Star::write(ucode, udata, kcode, kdata).expect("invalid STAR segment selectors");
     LStar::write(VirtAddr::from_ptr(syscall_entry as *const ()));
-    SFMask::write(RFlags::INTERRUPT_FLAG);
-}
-
-fn validate_user_range(ptr: u64, len: u64) -> Result<(), i64> {
-    if len == 0 {
-        return Ok(());
-    }
-    let end = ptr.checked_add(len).ok_or(EFAULT)?;
-    if ptr < USER_ADDR_MIN || end > USER_ADDR_MAX {
-        return Err(EFAULT);
-    }
-    Ok(())
-}
-
-fn read_user_cstr(ptr: u64, max_len: usize) -> Result<String, i64> {
-    if !(USER_ADDR_MIN..USER_ADDR_MAX).contains(&ptr) {
-        return Err(EFAULT);
-    }
-    let mut bytes = alloc::vec::Vec::new();
-    for i in 0..max_len {
-        let addr = ptr.checked_add(i as u64).ok_or(EFAULT)?;
-        if addr >= USER_ADDR_MAX {
-            return Err(EFAULT);
-        }
-        let b = unsafe { *(addr as *const u8) };
-        if b == 0 {
-            return String::from_utf8(bytes).map_err(|_| EINVAL);
-        }
-        bytes.push(b);
-    }
-    Err(ENAMETOOLONG)
+    SFMask::write(RFlags::INTERRUPT_FLAG | RFlags::ALIGNMENT_CHECK);
 }
 
 fn write_stat_buf(dst_ptr: u64, mode: u32, size: u64) -> i64 {
-    if let Err(e) = validate_user_range(dst_ptr, 144) {
-        return e;
-    }
     let mut buf = [0u8; 144];
     buf[0..8].copy_from_slice(&1u64.to_le_bytes());
     buf[8..16].copy_from_slice(&1u64.to_le_bytes());
@@ -235,28 +230,25 @@ fn write_stat_buf(dst_ptr: u64, mode: u32, size: u64) -> i64 {
     buf[56..64].copy_from_slice(&4096i64.to_le_bytes());
     let blocks = ((size + 511) / 512) as i64;
     buf[64..72].copy_from_slice(&blocks.to_le_bytes());
-    unsafe {
-        core::ptr::copy_nonoverlapping(buf.as_ptr(), dst_ptr as *mut u8, 144);
+    match copy_to_user(dst_ptr, &buf) {
+        Ok(()) => 0,
+        Err(e) => e,
     }
-    0
 }
 
 fn write_statfs_buf(dst_ptr: u64) -> i64 {
-    if let Err(e) = validate_user_range(dst_ptr, 120) {
-        return e;
-    }
     let mut buf = [0u8; 120];
     buf[0..8].copy_from_slice(&0x0102_1994i64.to_le_bytes()); // TMPFS_MAGIC
-    buf[8..16].copy_from_slice(&4096i64.to_le_bytes()); // f_bsize
-    buf[16..24].copy_from_slice(&4096i64.to_le_bytes()); // f_blocks
-    buf[24..32].copy_from_slice(&2048i64.to_le_bytes()); // f_bfree
-    buf[32..40].copy_from_slice(&2048i64.to_le_bytes()); // f_bavail
-    buf[64..72].copy_from_slice(&255i64.to_le_bytes()); // f_namelen
-    buf[72..80].copy_from_slice(&4096i64.to_le_bytes()); // f_frsize
-    unsafe {
-        core::ptr::copy_nonoverlapping(buf.as_ptr(), dst_ptr as *mut u8, 120);
+    buf[8..16].copy_from_slice(&4096i64.to_le_bytes());
+    buf[16..24].copy_from_slice(&4096i64.to_le_bytes());
+    buf[24..32].copy_from_slice(&2048i64.to_le_bytes());
+    buf[32..40].copy_from_slice(&2048i64.to_le_bytes());
+    buf[64..72].copy_from_slice(&255i64.to_le_bytes());
+    buf[72..80].copy_from_slice(&4096i64.to_le_bytes());
+    match copy_to_user(dst_ptr, &buf) {
+        Ok(()) => 0,
+        Err(e) => e,
     }
-    0
 }
 
 fn write_utsname_field(buf: &mut [u8], field_idx: usize, val: &[u8]) {
@@ -272,24 +264,23 @@ fn handle_poll(fds_ptr: u64, nfds: u64) -> i64 {
     if nfds > 1024 {
         return EINVAL;
     }
-    let total_bytes = nfds * 8;
-    if let Err(e) = validate_user_range(fds_ptr, total_bytes) {
-        return e;
-    }
     let mut ready_count = 0i64;
     for i in 0..nfds {
-        let entry = fds_ptr + i * 8;
-        let fd = unsafe { *(entry as *const i32) };
-        let events = unsafe { *((entry + 4) as *const i16) } as u32;
-        let revents = if fd < 0 {
+        let entry_ptr = fds_ptr + i * 8;
+        let mut pfd = match read_user_val::<PollFd>(entry_ptr) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let revents = if pfd.fd < 0 {
             0u16
-        } else if let Some(mask) = crate::vfs::fd_readiness(fd as u64) {
-            (mask & (events | crate::vfs::POLLERR | crate::vfs::POLLHUP)) as u16
+        } else if let Some(mask) = crate::vfs::fd_readiness(pfd.fd as u64) {
+            (mask & ((pfd.events as u32) | crate::vfs::POLLERR | crate::vfs::POLLHUP)) as u16
         } else {
             0x0020u16 // POLLNVAL
         };
-        unsafe {
-            *((entry + 6) as *mut u16) = revents;
+        pfd.revents = revents as i16;
+        if let Err(e) = write_user_val(entry_ptr, &pfd) {
+            return e;
         }
         if revents != 0 {
             ready_count += 1;
@@ -302,19 +293,17 @@ fn handle_epoll_wait(epfd: u64, events_ptr: u64, maxevents: u64) -> i64 {
     if maxevents == 0 || maxevents > 1024 {
         return EINVAL;
     }
-    let total_bytes = maxevents * 12;
-    if let Err(e) = validate_user_range(events_ptr, total_bytes) {
-        return e;
-    }
     let ready = match crate::vfs::epoll_wait(epfd, maxevents as usize) {
         Ok(list) => list,
         Err(e) => return e,
     };
     for (i, (ev, data)) in ready.iter().enumerate() {
-        let ptr = events_ptr + (i as u64) * 12;
-        unsafe {
-            core::ptr::write_unaligned(ptr as *mut u32, *ev);
-            core::ptr::write_unaligned((ptr + 4) as *mut u64, *data);
+        let out = EpollEvent {
+            events: *ev,
+            data: *data,
+        };
+        if let Err(e) = write_user_val(events_ptr + (i as u64) * 12, &out) {
+            return e;
         }
     }
     ready.len() as i64
@@ -327,6 +316,8 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         frame.rax = crate::win32::dispatch(frame) as u64;
         return;
     }
+
+    crate::audit::record_syscall(num);
 
     let arg1 = frame.rdi;
     let arg2 = frame.rsi;
@@ -366,26 +357,32 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
 
     let ret: i64 = match num {
         SYS_READ => {
-            let len = arg3.min(65536);
-            if let Err(e) = validate_user_range(arg2, len) {
-                e
-            } else if len == 0 {
+            let len = arg3.min(65536) as usize;
+            if len == 0 {
                 0
             } else {
-                let dst =
-                    unsafe { core::slice::from_raw_parts_mut(arg2 as *mut u8, len as usize) };
-                crate::vfs::read(arg1, dst)
+                let mut kbuf = vec![0u8; len];
+                let n = crate::vfs::read(arg1, &mut kbuf);
+                if n > 0 {
+                    match copy_to_user(arg2, &kbuf[..n as usize]) {
+                        Ok(()) => n,
+                        Err(e) => e,
+                    }
+                } else {
+                    n
+                }
             }
         }
         SYS_WRITE => {
-            let len = arg3.min(65536);
-            if let Err(e) = validate_user_range(arg2, len) {
-                e
-            } else if len == 0 {
+            let len = arg3.min(65536) as usize;
+            if len == 0 {
                 0
             } else {
-                let src = unsafe { core::slice::from_raw_parts(arg2 as *const u8, len as usize) };
-                crate::vfs::write(arg1, src)
+                let mut kbuf = vec![0u8; len];
+                match copy_from_user(&mut kbuf, arg2) {
+                    Ok(()) => crate::vfs::write(arg1, &kbuf),
+                    Err(e) => e,
+                }
             }
         }
         SYS_OPEN => match read_user_cstr(arg1, 512) {
@@ -408,57 +405,66 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         SYS_SIGALTSTACK => 0,
         SYS_IOCTL => ENOTTY,
         SYS_PREAD64 => {
-            let len = arg3.min(65536);
-            if let Err(e) = validate_user_range(arg2, len) {
-                e
-            } else if len == 0 {
+            let len = arg3.min(65536) as usize;
+            if len == 0 {
                 0
             } else {
-                let dst =
-                    unsafe { core::slice::from_raw_parts_mut(arg2 as *mut u8, len as usize) };
-                crate::vfs::pread(arg1, arg4 as usize, dst)
+                let mut kbuf = vec![0u8; len];
+                let n = crate::vfs::pread(arg1, arg4 as usize, &mut kbuf);
+                if n > 0 {
+                    match copy_to_user(arg2, &kbuf[..n as usize]) {
+                        Ok(()) => n,
+                        Err(e) => e,
+                    }
+                } else {
+                    n
+                }
             }
         }
         SYS_PWRITE64 => {
-            let len = arg3.min(65536);
-            if let Err(e) = validate_user_range(arg2, len) {
-                e
-            } else if len == 0 {
+            let len = arg3.min(65536) as usize;
+            if len == 0 {
                 0
             } else {
-                let src = unsafe { core::slice::from_raw_parts(arg2 as *const u8, len as usize) };
-                crate::vfs::pwrite(arg1, arg4 as usize, src)
+                let mut kbuf = vec![0u8; len];
+                match copy_from_user(&mut kbuf, arg2) {
+                    Ok(()) => crate::vfs::pwrite(arg1, arg4 as usize, &kbuf),
+                    Err(e) => e,
+                }
             }
         }
         SYS_READV => {
             if arg3 > 1024 {
                 EINVAL
-            } else if let Err(e) = validate_user_range(arg2, arg3 * 16) {
-                e
             } else {
                 let mut total: i64 = 0;
                 let mut err: Option<i64> = None;
                 for i in 0..arg3 {
-                    let entry_ptr = arg2 + i * 16;
-                    let base = unsafe { *(entry_ptr as *const u64) };
-                    let len = unsafe { *((entry_ptr + 8) as *const u64) };
-                    if len == 0 {
+                    let iov = match read_user_val::<IoVec>(arg2 + i * 16) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    };
+                    if iov.len == 0 {
                         continue;
                     }
-                    let capped = len.min(65536);
-                    if let Err(e) = validate_user_range(base, capped) {
-                        err = Some(e);
-                        break;
-                    }
-                    let dst =
-                        unsafe { core::slice::from_raw_parts_mut(base as *mut u8, capped as usize) };
-                    let n = crate::vfs::read(arg1, dst);
+                    let capped = iov.len.min(65536) as usize;
+                    let mut kbuf = vec![0u8; capped];
+                    let n = crate::vfs::read(arg1, &mut kbuf);
                     if n < 0 {
                         err = Some(n);
                         break;
                     }
+                    if n > 0 {
+                        if let Err(e) = copy_to_user(iov.base, &kbuf[..n as usize]) {
+                            err = Some(e);
+                            break;
+                        }
+                    }
                     total += n;
-                    if (n as u64) < capped {
+                    if (n as usize) < capped {
                         break;
                     }
                 }
@@ -472,26 +478,27 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         SYS_WRITEV => {
             if arg3 > 1024 {
                 EINVAL
-            } else if let Err(e) = validate_user_range(arg2, arg3 * 16) {
-                e
             } else {
                 let mut total: i64 = 0;
                 let mut err: Option<i64> = None;
                 for i in 0..arg3 {
-                    let entry_ptr = arg2 + i * 16;
-                    let base = unsafe { *(entry_ptr as *const u64) };
-                    let len = unsafe { *((entry_ptr + 8) as *const u64) };
-                    if len == 0 {
+                    let iov = match read_user_val::<IoVec>(arg2 + i * 16) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    };
+                    if iov.len == 0 {
                         continue;
                     }
-                    let capped = len.min(65536);
-                    if let Err(e) = validate_user_range(base, capped) {
+                    let capped = iov.len.min(65536) as usize;
+                    let mut kbuf = vec![0u8; capped];
+                    if let Err(e) = copy_from_user(&mut kbuf, iov.base) {
                         err = Some(e);
                         break;
                     }
-                    let src =
-                        unsafe { core::slice::from_raw_parts(base as *const u8, capped as usize) };
-                    let n = crate::vfs::write(arg1, src);
+                    let n = crate::vfs::write(arg1, &kbuf);
                     if n < 0 {
                         err = Some(n);
                         break;
@@ -505,40 +512,30 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
                 }
             }
         }
-        SYS_PIPE | SYS_PIPE2 => {
-            if let Err(e) = validate_user_range(arg1, 8) {
-                e
-            } else {
-                match crate::vfs::pipe2() {
-                    Ok((r_fd, w_fd)) => {
-                        unsafe {
-                            *(arg1 as *mut i32) = r_fd as i32;
-                            *((arg1 + 4) as *mut i32) = w_fd as i32;
-                        }
-                        0
-                    }
+        SYS_PIPE | SYS_PIPE2 => match crate::vfs::pipe2() {
+            Ok((r_fd, w_fd)) => {
+                let pair = [r_fd as i32, w_fd as i32];
+                match write_user_val(arg1, &pair) {
+                    Ok(()) => 0,
                     Err(e) => e,
                 }
             }
-        }
+            Err(e) => e,
+        },
         SYS_DUP => crate::vfs::dup(arg1),
         SYS_DUP2 => crate::vfs::dup2(arg1, arg2, false),
         SYS_DUP3 => crate::vfs::dup2(arg1, arg2, true),
         SYS_GETPID | SYS_GETTID | SYS_SET_TID_ADDRESS => 1,
         SYS_UNAME => {
-            if let Err(e) = validate_user_range(arg1, 390) {
-                e
-            } else {
-                let mut buf = [0u8; 390];
-                write_utsname_field(&mut buf, 0, b"Linux");
-                write_utsname_field(&mut buf, 1, b"ranel");
-                write_utsname_field(&mut buf, 2, b"6.6.0-ranel");
-                write_utsname_field(&mut buf, 3, b"#1 SMP Ranel Sandbox");
-                write_utsname_field(&mut buf, 4, b"x86_64");
-                unsafe {
-                    core::ptr::copy_nonoverlapping(buf.as_ptr(), arg1 as *mut u8, 390);
-                }
-                0
+            let mut buf = [0u8; 390];
+            write_utsname_field(&mut buf, 0, b"Linux");
+            write_utsname_field(&mut buf, 1, b"ranel");
+            write_utsname_field(&mut buf, 2, b"6.6.0-ranel");
+            write_utsname_field(&mut buf, 3, b"#1 SMP Ranel Sandbox");
+            write_utsname_field(&mut buf, 4, b"x86_64");
+            match copy_to_user(arg1, &buf) {
+                Ok(()) => 0,
+                Err(e) => e,
             }
         }
         SYS_FCNTL => match arg2 {
@@ -552,14 +549,13 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
             let need = cwd.len() + 1;
             if (arg2 as usize) < need {
                 ERANGE
-            } else if let Err(e) = validate_user_range(arg1, need as u64) {
-                e
             } else {
-                unsafe {
-                    core::ptr::copy_nonoverlapping(cwd.as_ptr(), arg1 as *mut u8, cwd.len());
-                    *((arg1 + cwd.len() as u64) as *mut u8) = 0;
+                let mut buf = vec![0u8; need];
+                buf[..cwd.len()].copy_from_slice(cwd.as_bytes());
+                match copy_to_user(arg1, &buf) {
+                    Ok(()) => need as i64,
+                    Err(e) => e,
                 }
-                need as i64
             }
         }
         SYS_CHDIR => match read_user_cstr(arg1, 512) {
@@ -587,13 +583,9 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
             Ok(path) if path == "/proc/self/exe" => {
                 let val = b"/ranel-guest";
                 let n = (arg3 as usize).min(val.len());
-                if let Err(e) = validate_user_range(arg2, n as u64) {
-                    e
-                } else {
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(val.as_ptr(), arg2 as *mut u8, n);
-                    }
-                    n as i64
+                match copy_to_user(arg2, &val[..n]) {
+                    Ok(()) => n as i64,
+                    Err(e) => e,
                 }
             }
             Ok(_) => EINVAL,
@@ -618,14 +610,10 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
                 }
             }
             ARCH_GET_FS => {
-                if let Err(e) = validate_user_range(arg2, 8) {
-                    e
-                } else {
-                    let val = unsafe { Msr::new(0xC000_0100).read() };
-                    unsafe {
-                        *(arg2 as *mut u64) = val;
-                    }
-                    0
+                let val = unsafe { Msr::new(0xC000_0100).read() };
+                match write_user_val(arg2, &val) {
+                    Ok(()) => 0,
+                    Err(e) => e,
                 }
             }
             _ => EINVAL,
@@ -633,49 +621,46 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         SYS_SCHED_GETAFFINITY => {
             if arg2 < 8 {
                 EINVAL
-            } else if let Err(e) = validate_user_range(arg3, 8) {
-                e
             } else {
-                unsafe {
-                    *(arg3 as *mut u64) = 1;
+                match write_user_val(arg3, &1u64) {
+                    Ok(()) => 8,
+                    Err(e) => e,
                 }
-                8
             }
         }
         SYS_GETDENTS64 => {
-            let len = arg3.min(65536);
-            if let Err(e) = validate_user_range(arg2, len) {
-                e
+            let len = arg3.min(65536) as usize;
+            let mut kbuf = vec![0u8; len];
+            let n = crate::vfs::getdents64(arg1, &mut kbuf);
+            if n > 0 {
+                match copy_to_user(arg2, &kbuf[..n as usize]) {
+                    Ok(()) => n,
+                    Err(e) => e,
+                }
             } else {
-                let dst =
-                    unsafe { core::slice::from_raw_parts_mut(arg2 as *mut u8, len as usize) };
-                crate::vfs::getdents64(arg1, dst)
+                n
             }
         }
         SYS_CLOCK_GETTIME => {
-            if let Err(e) = validate_user_range(arg2, 16) {
-                e
-            } else {
-                let ms = crate::sandbox::clock_ms();
-                let tv_sec = (ms / 1000) as i64;
-                let tv_nsec = ((ms % 1000) * 1_000_000) as i64;
-                unsafe {
-                    *(arg2 as *mut i64) = tv_sec;
-                    *((arg2 + 8) as *mut i64) = tv_nsec;
-                }
-                0
+            let ms = crate::sandbox::clock_ms();
+            let ts = TimeSpec {
+                tv_sec: (ms / 1000) as i64,
+                tv_nsec: ((ms % 1000) * 1_000_000) as i64,
+            };
+            match write_user_val(arg2, &ts) {
+                Ok(()) => 0,
+                Err(e) => e,
             }
         }
         SYS_EPOLL_CREATE1 => crate::vfs::epoll_create1(),
         SYS_EPOLL_CTL => {
             if arg2 == crate::vfs::EPOLL_CTL_DEL {
                 crate::vfs::epoll_ctl(arg1, arg2, arg3, 0, 0)
-            } else if let Err(e) = validate_user_range(arg4, 12) {
-                e
             } else {
-                let ev = unsafe { core::ptr::read_unaligned(arg4 as *const u32) };
-                let data = unsafe { core::ptr::read_unaligned((arg4 + 4) as *const u64) };
-                crate::vfs::epoll_ctl(arg1, arg2, arg3, ev, data)
+                match read_user_val::<EpollEvent>(arg4) {
+                    Ok(ev) => crate::vfs::epoll_ctl(arg1, arg2, arg3, ev.events, ev.data),
+                    Err(e) => e,
+                }
             }
         }
         SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT => handle_epoll_wait(arg1, arg2, arg3),
@@ -720,27 +705,21 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
             Ok(path) if path == "/proc/self/exe" => {
                 let val = b"/ranel-guest";
                 let n = (arg4 as usize).min(val.len());
-                if let Err(e) = validate_user_range(arg3, n as u64) {
-                    e
-                } else {
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(val.as_ptr(), arg3 as *mut u8, n);
-                    }
-                    n as i64
+                match copy_to_user(arg3, &val[..n]) {
+                    Ok(()) => n as i64,
+                    Err(e) => e,
                 }
             }
             Ok(_) => EINVAL,
             Err(e) => e,
         },
         SYS_GETRANDOM => {
-            let len = arg2.min(4096);
-            if let Err(e) = validate_user_range(arg1, len) {
-                e
-            } else {
-                let dst =
-                    unsafe { core::slice::from_raw_parts_mut(arg1 as *mut u8, len as usize) };
-                crate::sandbox::next_random_bytes(dst);
-                len as i64
+            let len = arg2.min(4096) as usize;
+            let mut kbuf = vec![0u8; len];
+            crate::sandbox::next_random_bytes(&mut kbuf);
+            match copy_to_user(arg1, &kbuf) {
+                Ok(()) => len as i64,
+                Err(e) => e,
             }
         }
         SYS_STATX => ENOSYS,
@@ -753,12 +732,18 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
                 crate::sandbox::guest_used_kib()
             );
             if arg1 == 0 {
-                exit_qemu(QemuExitCode::Success);
+                crate::audit::emit_and_exit("ok", 0, None, QemuExitCode::Success);
             } else {
-                exit_qemu(QemuExitCode::GuestFailed);
+                crate::audit::emit_and_exit(
+                    "guest_error",
+                    arg1 as u32,
+                    None,
+                    QemuExitCode::GuestFailed,
+                );
             }
         }
         _ => {
+            crate::audit::record_blocked();
             serial_println!("[ranel] blocked unsupported syscall {}", num);
             ENOSYS
         }
