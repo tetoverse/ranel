@@ -1,6 +1,6 @@
 # ranel
 
-`ranel` is a bare-metal `x86_64` sandbox micro-kernel written in `#![no_std]` Rust, paired with a host CLI runner (`ranel`). It executes untrusted `x86_64` binaries inside an isolated QEMU VM with hardware Ring 3 privilege separation, a Linux syscall ABI, a RAM-backed temporary filesystem (`tmpfs`), and hard memory and execution-time limits.
+`ranel` is a bare-metal `x86_64` sandbox micro-kernel written in `#![no_std]` Rust, paired with a host CLI runner (`ranel`). It executes and inspects untrusted Linux ELF64 and Windows PE32+ (`.exe`) binaries inside an isolated QEMU VM with hardware Ring 3 + `SMEP`/`SMAP` isolation, a Linux syscall ABI, an in-memory Win32 shim, a RAM-backed temporary filesystem (`tmpfs`), structured JSON audit telemetry, and hard memory/execution-time limits.
 
 It builds and runs natively on Windows (without WSL) as well as Linux.
 
@@ -146,8 +146,8 @@ cargo run -- run target\x86_64-unknown-none\debug\ranel-guest-fault
 ## Implemented Linux `x86_64` Syscalls
 
 - **Memory:** `mmap` (9, anonymous, `MAP_FIXED`, and file-backed), `mprotect` (10), `munmap` (11), `brk` (12)
-- **Filesystem & I/O:** `read` (0), `write` (1), `open` (2), `close` (3), `fstat` (5), `poll` (7), `lseek` (8), `ioctl` (16, `-ENOTTY`), `pread64` (17), `pwrite64` (18), `readv` (19), `writev` (20), `pipe` (22), `dup` (32), `dup2` (33), `fcntl` (72), `ftruncate` (77), `getcwd` (79), `chdir` (80), `fchdir` (81), `rename` (82), `mkdir` (83), `rmdir` (84), `unlink` (87), `readlink` (89), `statfs` (137), `fstatfs` (138), `getdents64` (217), `epoll_wait` (232), `epoll_ctl` (233), `openat` (257), `mkdirat` (258), `newfstatat` (262), `unlinkat` (263), `renameat` (264), `readlinkat` (267), `ppoll` (271), `epoll_pwait` (281), `eventfd` (284), `eventfd2` (290), `epoll_create1` (291), `dup3` (292), `pipe2` (293), `renameat2` (316), `statx` (332, `-ENOSYS` fallback)
-- **Process, Signals, TLS & System:** `rt_sigaction` (13), `rt_sigprocmask` (14), `rt_sigreturn` (15), `getpid` (39), `exit` (60), `kill` (62), `uname` (63), `getuid` (102), `getgid` (104), `geteuid` (107), `getegid` (108), `sigaltstack` (131), `arch_prctl` (158, `ARCH_SET_FS`/`ARCH_GET_FS`), `gettid` (186), `sched_getaffinity` (204), `set_tid_address` (218), `clock_gettime` (228), `exit_group` (231), `tgkill` (234), `getrandom` (318)
+- **Filesystem & I/O:** `read` (0), `write` (1), `open` (2), `close` (3), `stat` (4), `fstat` (5), `lstat` (6), `poll` (7), `lseek` (8), `ioctl` (16, `-ENOTTY`), `pread64` (17), `pwrite64` (18), `readv` (19), `writev` (20), `access` (21), `pipe` (22), `dup` (32), `dup2` (33), `sendfile` (40), `fcntl` (72), `ftruncate` (77), `getcwd` (79), `chdir` (80), `fchdir` (81), `rename` (82), `mkdir` (83), `rmdir` (84), `unlink` (87), `readlink` (89), `statfs` (137), `fstatfs` (138), `getdents64` (217), `epoll_wait` (232), `epoll_ctl` (233), `openat` (257), `mkdirat` (258), `newfstatat` (262), `unlinkat` (263), `renameat` (264), `readlinkat` (267), `faccessat` (269), `ppoll` (271), `epoll_pwait` (281), `eventfd` (284), `eventfd2` (290), `epoll_create1` (291), `dup3` (292), `pipe2` (293), `renameat2` (316), `statx` (332, `-ENOSYS` fallback)
+- **Process, Signals, TLS & System:** `rt_sigaction` (13), `rt_sigprocmask` (14), `rt_sigreturn` (15), `getpid` (39), `exit` (60), `kill` (62), `uname` (63), `umask` (95), `gettimeofday` (96), `getrlimit` (97), `getuid` (102), `getgid` (104), `geteuid` (107), `getegid` (108), `getppid` (110), `getpgrp` (111), `getpgid` (121), `getsid` (124), `sigaltstack` (131), `arch_prctl` (158, `ARCH_SET_FS`/`ARCH_GET_FS`), `gettid` (186), `time` (201), `sched_getaffinity` (204), `set_tid_address` (218), `clock_gettime` (228), `exit_group` (231), `tgkill` (234), `prlimit64` (302), `getrandom` (318)
 
 Unsupported syscalls are logged in `--verbose` mode and return `-ENOSYS` (`-38`).
 
@@ -159,7 +159,7 @@ Unsupported syscalls are logged in `--verbose` mode and return `-ENOSYS` (`-38`)
 ├── Cargo.toml                # Workspace manifest
 ├── rust-toolchain.toml       # Pinned nightly toolchain and bare-metal targets
 ├── kernel/                   # #![no_std] x86_64 kernel (ranel-kernel)
-├── ranel-cli/                # Host runner CLI and RNL1 image builder (ranel)
+├── ranel-cli/                # Host runner CLI and RNL2 image builder (ranel)
 └── guests/
     ├── hello/                # Minimal Ring 3 write + exit test
     ├── fault/                # Privileged hlt isolation test (#GP)
@@ -168,9 +168,21 @@ Unsupported syscalls are logged in `--verbose` mode and return `-ENOSYS` (`-38`)
     ├── std-app/              # Full Rust std + tmpfs musl test binary
     ├── phase5-test/          # argv, env, stdin, mount, output, deterministic test
     ├── phase6-test/          # dirs, file mmap, pipe/dup2, eventfd/epoll, signals test
+    ├── wasm-runner/          # Embedded wasmi WebAssembly runtime guest (ranel wasm-demo)
     ├── win-hello/            # Standalone Windows PE32+ console .exe test guest
     └── phase8-sec/           # SMEP/SMAP, EFAULT, no-rwx, readonly, stack guard tests
 ```
+
+## Roadmap
+
+See [ROADMAP.md](./ROADMAP.md) for the full 18-phase engineering plan:
+
+- **Completed (Phases 0–8):** Bare-metal boot, Ring 3 ELF64 & PE32+ `.exe` loaders, `tmpfs` & host mounts, extended Linux ABI (`epoll`, signals, static BusyBox, embedded `wasmi`), hardware `SMEP`/`SMAP`, fault-safe `usercopy`, stack guard pages, `--policy`, `--no-rwx`, and `--audit-json`.
+- **Upcoming Flagship Milestones (Phases 9–17):**
+  - `WHPX`/`KVM`/`HVF` hardware acceleration, x2APIC timer, SMP, and sub-10ms VM snapshots.
+  - Real-world `.exe` behavioral inspection (`ranel inspect`) with full CRT/`*W` APIs, dynamic fallback stubs, and in-memory Registry, network C2, and process-spawn honeypot traps.
+  - Native `--gui` window & headless `--screenshot` capture, Win32 `user32`/`gdi32` GUI, real DLL loader, and 32-bit `WoW64`.
+  - Preemptive multi-process scheduler (`fork`/`clone`/`futex`, static Go), dynamic ELF/Alpine/Arch rootfs, VirtIO-GPU 2D/3D + Wayland/X11, time-travel forensics, and a Host Desktop Control Center + SDKs.
 
 ## Current Limitations
 
