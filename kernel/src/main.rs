@@ -9,6 +9,7 @@ mod elf;
 mod gdt;
 mod interrupts;
 mod memory;
+mod pe;
 mod qemu;
 mod sandbox;
 mod serial;
@@ -17,6 +18,7 @@ mod syscall;
 mod timer;
 mod usermode;
 mod vfs;
+mod win32;
 
 use alloc::{boxed::Box, string::String, vec::Vec};
 use bootloader_api::config::Mapping;
@@ -50,7 +52,7 @@ fn enable_sse() {
 
 fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     enable_sse();
-    serial_println!("[ranel] kernel booted (Phase 6)");
+    serial_println!("[ranel] kernel booted (Phase 7)");
 
     gdt::init();
     interrupts::init_idt();
@@ -124,31 +126,80 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                 cfg.deterministic
             );
             serial_println!(
-                "[ranel] loading guest ELF ({} bytes)...",
+                "[ranel] loading guest binary ({} bytes)...",
                 cfg.elf_bytes.len()
             );
-            let loaded = elf::load_elf(
-                cfg.elf_bytes,
-                &mut mapper,
-                &mut frame_allocator,
-                phys_mem_offset,
-                cfg.ram_limit_bytes,
-            )
-            .expect("failed to load guest ELF");
-            let user_stack_top = usermode::prepare_user_stack(
-                &mut mapper,
-                &mut frame_allocator,
-                phys_mem_offset,
-                &loaded,
-                &cfg.argv,
-                &cfg.env,
-                cfg.deterministic,
-            )
-            .expect("failed to map user stack");
-            let initial_pages = loaded.pages_mapped + usermode::USER_STACK_PAGES;
-            let entry_point = loaded.entry_point;
-            let elf_pages = loaded.pages_mapped;
-            let max_vaddr = loaded.max_vaddr;
+
+            let (entry_point, user_stack_top, initial_pages, max_vaddr) =
+                if cfg.elf_bytes.starts_with(b"MZ") {
+                    let loaded = pe::load_pe(
+                        cfg.elf_bytes,
+                        &mut mapper,
+                        &mut frame_allocator,
+                        phys_mem_offset,
+                        cfg.ram_limit_bytes,
+                    )
+                    .expect("failed to load guest PE32+");
+                    let win32_pages = win32::setup_runtime(
+                        &mut mapper,
+                        &mut frame_allocator,
+                        phys_mem_offset,
+                        loaded.load_base,
+                        &cfg.argv,
+                    )
+                    .expect("failed to initialize Win32 runtime");
+                    let user_rsp = usermode::prepare_windows_stack(
+                        &mut mapper,
+                        &mut frame_allocator,
+                        phys_mem_offset,
+                    )
+                    .expect("failed to map Windows user stack");
+                    serial_println!(
+                        "[ranel] entering Ring 3 (PE32+) at {:#x} (stack {:#x}, {} PE pages, {} imports)",
+                        loaded.entry_point,
+                        user_rsp,
+                        loaded.pages_mapped,
+                        loaded.imports_resolved
+                    );
+                    (
+                        loaded.entry_point,
+                        user_rsp,
+                        loaded.pages_mapped + win32_pages + usermode::USER_STACK_PAGES,
+                        loaded.max_vaddr,
+                    )
+                } else {
+                    let loaded = elf::load_elf(
+                        cfg.elf_bytes,
+                        &mut mapper,
+                        &mut frame_allocator,
+                        phys_mem_offset,
+                        cfg.ram_limit_bytes,
+                    )
+                    .expect("failed to load guest ELF");
+                    let user_rsp = usermode::prepare_user_stack(
+                        &mut mapper,
+                        &mut frame_allocator,
+                        phys_mem_offset,
+                        &loaded,
+                        &cfg.argv,
+                        &cfg.env,
+                        cfg.deterministic,
+                    )
+                    .expect("failed to map user stack");
+                    serial_println!(
+                        "[ranel] entering Ring 3 (ELF64) at {:#x} (stack {:#x}, {} ELF pages)",
+                        loaded.entry_point,
+                        user_rsp,
+                        loaded.pages_mapped
+                    );
+                    (
+                        loaded.entry_point,
+                        user_rsp,
+                        loaded.pages_mapped + usermode::USER_STACK_PAGES,
+                        loaded.max_vaddr,
+                    )
+                };
+
             vfs::init(cfg.ram_limit_bytes);
             vfs::set_stdin(cfg.stdin_bytes);
             for m in &cfg.mounts {
@@ -164,12 +215,6 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                 max_vaddr,
             );
             timer::arm_timeout(cfg.timeout_ms);
-            serial_println!(
-                "[ranel] entering Ring 3 at {:#x} (stack {:#x}, {} ELF pages)",
-                entry_point,
-                user_stack_top,
-                elf_pages
-            );
             serial_println!("---RANEL-GUEST-START---");
             unsafe {
                 usermode::enter_usermode(entry_point, user_stack_top);
