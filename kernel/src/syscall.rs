@@ -323,6 +323,11 @@ fn handle_epoll_wait(epfd: u64, events_ptr: u64, maxevents: u64) -> i64 {
 #[no_mangle]
 extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
     let num = frame.rax;
+    if num >= crate::win32::WIN32_SYSCALL_BASE {
+        frame.rax = crate::win32::dispatch(frame) as u64;
+        return;
+    }
+
     let arg1 = frame.rdi;
     let arg2 = frame.rsi;
     let arg3 = frame.rdx;
