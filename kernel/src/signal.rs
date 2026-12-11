@@ -1,8 +1,9 @@
 use spin::Mutex;
 
-use crate::qemu::{exit_qemu, QemuExitCode};
+use crate::qemu::QemuExitCode;
 use crate::serial_println;
 use crate::syscall::{SyscallFrame, USER_ADDR_MAX, USER_ADDR_MIN};
+use crate::usercopy::{read_user_val, valid_user_range, write_user_val};
 
 const SIG_DFL: u64 = 0;
 const SIG_IGN: u64 = 1;
@@ -20,15 +21,16 @@ const SIG_SETMASK: u64 = 2;
 const EFAULT: i64 = -14;
 const EINVAL: i64 = -22;
 
+#[repr(C)]
 #[derive(Clone, Copy)]
-struct SigAction {
+struct KernelSigAction {
     handler: u64,
     flags: u64,
     restorer: u64,
     mask: u64,
 }
 
-impl SigAction {
+impl KernelSigAction {
     const fn default_action() -> Self {
         Self {
             handler: SIG_DFL,
@@ -40,14 +42,14 @@ impl SigAction {
 }
 
 struct SignalState {
-    actions: [SigAction; 65],
+    actions: [KernelSigAction; 65],
     blocked: u64,
 }
 
 impl SignalState {
     const fn new() -> Self {
         Self {
-            actions: [SigAction::default_action(); 65],
+            actions: [KernelSigAction::default_action(); 65],
             blocked: 0,
         }
     }
@@ -57,15 +59,8 @@ static SIGNALS: Mutex<SignalState> = Mutex::new(SignalState::new());
 
 pub fn init() {
     let mut state = SIGNALS.lock();
-    state.actions = [SigAction::default_action(); 65];
+    state.actions = [KernelSigAction::default_action(); 65];
     state.blocked = 0;
-}
-
-fn valid_user_range(ptr: u64, len: u64) -> bool {
-    let Some(end) = ptr.checked_add(len) else {
-        return false;
-    };
-    ptr >= USER_ADDR_MIN && end <= USER_ADDR_MAX
 }
 
 pub fn sys_rt_sigaction(sig: u64, act_ptr: u64, oldact_ptr: u64) -> i64 {
@@ -76,55 +71,39 @@ pub fn sys_rt_sigaction(sig: u64, act_ptr: u64, oldact_ptr: u64) -> i64 {
         return EINVAL;
     }
 
-    let mut state = SIGNALS.lock();
+    let old_action = { SIGNALS.lock().actions[sig as usize] };
     if oldact_ptr != 0 {
-        if !valid_user_range(oldact_ptr, 32) {
-            return EFAULT;
-        }
-        let cur = state.actions[sig as usize];
-        unsafe {
-            *(oldact_ptr as *mut u64) = cur.handler;
-            *((oldact_ptr + 8) as *mut u64) = cur.flags;
-            *((oldact_ptr + 16) as *mut u64) = cur.restorer;
-            *((oldact_ptr + 24) as *mut u64) = cur.mask;
+        if let Err(e) = write_user_val(oldact_ptr, &old_action) {
+            return e;
         }
     }
 
     if act_ptr != 0 {
-        if !valid_user_range(act_ptr, 32) {
-            return EFAULT;
-        }
-        let new_act = unsafe {
-            SigAction {
-                handler: *(act_ptr as *const u64),
-                flags: *((act_ptr + 8) as *const u64),
-                restorer: *((act_ptr + 16) as *const u64),
-                mask: *((act_ptr + 24) as *const u64),
-            }
+        let new_act = match read_user_val::<KernelSigAction>(act_ptr) {
+            Ok(a) => a,
+            Err(e) => return e,
         };
-        state.actions[sig as usize] = new_act;
+        SIGNALS.lock().actions[sig as usize] = new_act;
     }
 
     0
 }
 
 pub fn sys_rt_sigprocmask(how: u64, set_ptr: u64, oldset_ptr: u64) -> i64 {
-    let mut state = SIGNALS.lock();
+    let old_blocked = { SIGNALS.lock().blocked };
     if oldset_ptr != 0 {
-        if !valid_user_range(oldset_ptr, 8) {
-            return EFAULT;
-        }
-        unsafe {
-            *(oldset_ptr as *mut u64) = state.blocked;
+        if let Err(e) = write_user_val(oldset_ptr, &old_blocked) {
+            return e;
         }
     }
 
     if set_ptr != 0 {
-        if !valid_user_range(set_ptr, 8) {
-            return EFAULT;
-        }
-        let set = unsafe { *(set_ptr as *const u64) };
+        let set = match read_user_val::<u64>(set_ptr) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
         let unmaskable = (1u64 << (SIGKILL - 1)) | (1u64 << (SIGSTOP - 1));
+        let mut state = SIGNALS.lock();
         match how {
             SIG_BLOCK => state.blocked = (state.blocked | set) & !unmaskable,
             SIG_UNBLOCK => state.blocked &= !set,
@@ -153,7 +132,7 @@ pub fn deliver_signal(frame: &mut SyscallFrame, sig: u64) -> i64 {
     }
     if sig == SIGKILL {
         serial_println!("[ranel] guest killed by SIGKILL");
-        exit_qemu(QemuExitCode::GuestFailed);
+        crate::audit::emit_and_exit("killed_sigkill", 1, None, QemuExitCode::GuestFailed);
     }
 
     let (action, old_mask) = {
@@ -169,7 +148,7 @@ pub fn deliver_signal(frame: &mut SyscallFrame, sig: u64) -> i64 {
             return 0;
         }
         serial_println!("[ranel] guest terminated by signal {}", sig);
-        exit_qemu(QemuExitCode::GuestFailed);
+        crate::audit::emit_and_exit("killed_signal", 1, None, QemuExitCode::GuestFailed);
     }
 
     if action.handler < USER_ADDR_MIN
@@ -195,8 +174,8 @@ pub fn deliver_signal(frame: &mut SyscallFrame, sig: u64) -> i64 {
         saved_mask: old_mask,
         saved_regs: saved,
     };
-    unsafe {
-        *(sig_rsp as *mut UserSignalFrame) = user_frame;
+    if let Err(e) = write_user_val(sig_rsp, &user_frame) {
+        return e;
     }
 
     {
@@ -215,14 +194,24 @@ pub fn deliver_signal(frame: &mut SyscallFrame, sig: u64) -> i64 {
 }
 
 pub fn sys_rt_sigreturn(frame: &mut SyscallFrame) {
-    let payload_len = 8u64 + core::mem::size_of::<SyscallFrame>() as u64;
-    if !valid_user_range(frame.rsp, payload_len) {
+    let Ok(saved_mask) = read_user_val::<u64>(frame.rsp) else {
         serial_println!("[ranel] SANDBOX KILLED: Invalid rt_sigreturn stack");
-        exit_qemu(QemuExitCode::SecurityFault);
-    }
-
-    let saved_mask = unsafe { *(frame.rsp as *const u64) };
-    let saved_regs = unsafe { *((frame.rsp + 8) as *const SyscallFrame) };
+        crate::audit::emit_and_exit(
+            "security_fault",
+            139,
+            Some(("sigreturn_fault", frame.rcx, frame.rsp)),
+            QemuExitCode::SecurityFault,
+        );
+    };
+    let Ok(saved_regs) = read_user_val::<SyscallFrame>(frame.rsp + 8) else {
+        serial_println!("[ranel] SANDBOX KILLED: Invalid rt_sigreturn frame");
+        crate::audit::emit_and_exit(
+            "security_fault",
+            139,
+            Some(("sigreturn_fault", frame.rcx, frame.rsp)),
+            QemuExitCode::SecurityFault,
+        );
+    };
 
     if saved_regs.rcx < USER_ADDR_MIN
         || saved_regs.rcx >= USER_ADDR_MAX
@@ -230,7 +219,12 @@ pub fn sys_rt_sigreturn(frame: &mut SyscallFrame) {
         || saved_regs.rsp >= USER_ADDR_MAX
     {
         serial_println!("[ranel] SANDBOX KILLED: Invalid rt_sigreturn target");
-        exit_qemu(QemuExitCode::SecurityFault);
+        crate::audit::emit_and_exit(
+            "security_fault",
+            139,
+            Some(("sigreturn_target", saved_regs.rcx, saved_regs.rsp)),
+            QemuExitCode::SecurityFault,
+        );
     }
 
     {
