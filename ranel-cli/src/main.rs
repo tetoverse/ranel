@@ -11,6 +11,7 @@ const FLAG_DETERMINISTIC: u64 = 1 << 0;
 enum Mode {
     Demo,
     StdDemo,
+    WinDemo,
     Run(PathBuf),
 }
 
@@ -282,7 +283,9 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
         if arg.starts_with('-') {
             return Err(format!("unknown option: {}", arg));
         }
-        if subcmd.is_none() && (arg == "demo" || arg == "std-demo" || arg == "run") {
+        if subcmd.is_none()
+            && (arg == "demo" || arg == "std-demo" || arg == "win-demo" || arg == "run")
+        {
             subcmd = Some(arg.as_str());
             i += 1;
             continue;
@@ -304,6 +307,12 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
                 return Err(format!("unexpected argument: {}", extra));
             }
             Mode::StdDemo
+        }
+        Some("win-demo") => {
+            if let Some(extra) = positional {
+                return Err(format!("unexpected argument: {}", extra));
+            }
+            Mode::WinDemo
         }
         Some("demo") | None => {
             if let Some(extra) = positional {
@@ -336,7 +345,8 @@ fn print_usage() {
          Usage:\n\
          \tranel [demo] [options] [-- <guest-args>...]\n\
          \tranel std-demo [options] [-- <guest-args>...]\n\
-         \tranel run <path-to-elf> [options] [-- <guest-args>...]\n\
+         \tranel win-demo [options] [-- <guest-args>...]\n\
+         \tranel run <path-to-elf-or-exe> [options] [-- <guest-args>...]\n\
          \n\
          Options:\n\
          \t--ram <size>              Guest RAM limit (e.g. 512K, 16M; default: 16M)\n\
@@ -537,6 +547,21 @@ fn main() -> ExitCode {
                 .join("x86_64-unknown-linux-musl")
                 .join("debug")
                 .join("ranel-guest-std")
+        }
+        Mode::WinDemo => {
+            if let Err(code) = build_target(
+                workspace_root,
+                "ranel-guest-win",
+                "x86_64-pc-windows-msvc",
+                opts.verbose,
+            ) {
+                return code;
+            }
+            workspace_root
+                .join("target")
+                .join("x86_64-pc-windows-msvc")
+                .join("debug")
+                .join("ranel-guest-win.exe")
         }
         Mode::Run(ref p) => {
             let resolved = resolve_path(p);
