@@ -18,16 +18,22 @@ unsafe fn active_level_4_table(physical_memory_offset: VirtAddr) -> &'static mut
     &mut *page_table_ptr
 }
 
+const MIN_ALLOC_PHYS_ADDR: u64 = 0x10_0000;
+
 pub struct BootInfoFrameAllocator {
     memory_regions: &'static MemoryRegions,
-    next: usize,
+    region_idx: usize,
+    next_addr: u64,
+    allocated: usize,
 }
 
 impl BootInfoFrameAllocator {
     pub unsafe fn init(memory_regions: &'static MemoryRegions) -> Self {
         Self {
             memory_regions,
-            next: 0,
+            region_idx: 0,
+            next_addr: 0,
+            allocated: 0,
         }
     }
 
@@ -40,25 +46,32 @@ impl BootInfoFrameAllocator {
     }
 
     pub fn allocated_frames(&self) -> usize {
-        self.next
-    }
-
-    fn usable_frames(&self) -> impl Iterator<Item = PhysFrame> + '_ {
-        self.memory_regions
-            .iter()
-            .filter(|r| r.kind == MemoryRegionKind::Usable)
-            .flat_map(|r| {
-                let start = (r.start + 4095) & !4095;
-                (start..r.end).step_by(4096)
-            })
-            .map(|addr| PhysFrame::containing_address(PhysAddr::new(addr)))
+        self.allocated
     }
 }
 
 unsafe impl FrameAllocator<Size4KiB> for BootInfoFrameAllocator {
     fn allocate_frame(&mut self) -> Option<PhysFrame> {
-        let frame = self.usable_frames().nth(self.next);
-        self.next += 1;
-        frame
+        while self.region_idx < self.memory_regions.len() {
+            let region = &self.memory_regions[self.region_idx];
+            if region.kind != MemoryRegionKind::Usable {
+                self.region_idx += 1;
+                self.next_addr = 0;
+                continue;
+            }
+            let min_start = ((region.start + 4095) & !4095).max(MIN_ALLOC_PHYS_ADDR);
+            if self.next_addr < min_start {
+                self.next_addr = min_start;
+            }
+            if self.next_addr + 4096 <= region.end {
+                let addr = self.next_addr;
+                self.next_addr += 4096;
+                self.allocated += 1;
+                return Some(PhysFrame::containing_address(PhysAddr::new(addr)));
+            }
+            self.region_idx += 1;
+            self.next_addr = 0;
+        }
+        None
     }
 }
