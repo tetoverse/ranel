@@ -378,6 +378,10 @@ name = "ranel-guest-fault"
 version = "0.1.0"
 
 [[package]]
+name = "ranel-guest-gui"
+version = "0.1.0"
+
+[[package]]
 name = "ranel-guest-hello"
 version = "0.1.0"
 
@@ -418,6 +422,10 @@ version = "0.1.0"
 
 [[package]]
 name = "ranel-guest-win-behav-sim"
+version = "0.1.0"
+
+[[package]]
+name = "ranel-guest-win-gui"
 version = "0.1.0"
 
 [[package]]
