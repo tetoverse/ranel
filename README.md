@@ -34,7 +34,7 @@ It builds and runs natively on Windows (without WSL) as well as Linux.
 ## Current Capabilities
 
 - **Hardware Ring 3 Isolation:** Guest code executes at `CPL=3`. Privileged instructions (`hlt`, port I/O, MSR writes) and invalid memory accesses trap into Ring 0 exception handlers (`#GP`, `#PF`, `#DE`, `#UD`) and terminate the sandbox without crashing the kernel.
-- **Static Linux ELF64 Support:** Loads `ET_EXEC` and PIE (`ET_DYN`) binaries, enforces per-segment `WRITABLE` and `NO_EXECUTE` page flags, and constructs a System V AMD64 startup stack (`argc`, `argv`, `envp`, `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_PAGESZ`, `AT_RANDOM`).
+- **Dual Binary Format Support (Linux ELF64 & Windows PE32+):** Auto-detects `\x7fELF` and `MZ` binaries. Loads static Linux ELF64 (`ET_EXEC` and PIE `ET_DYN`) as well as standalone 64-bit Windows console `.exe` (PE32+) binaries with `.reloc` base relocations, TEB/PEB (`IA32_GS_BASE`), and an in-memory `kernel32.dll` Ring 3 trampoline shim.
 - **Real Rust `std` Guests (`musl`):** Statically linked `x86_64-unknown-linux-musl` binaries compiled directly on Windows via bundled `rust-lld` run inside `ranel` with heap allocation, thread-local storage (`ARCH_SET_FS`), and filesystem I/O.
 - **Hard Resource Limits:**
   - `--timeout <duration>`: Enforced in hardware via 100 Hz PIT timer interrupts (preempts tight infinite loops in Ring 3).
@@ -78,7 +78,8 @@ cargo run -- run path\to\binary --ram 16M --timeout 3s
 Usage:
 	ranel [demo] [options] [-- <guest-args>...]
 	ranel std-demo [options] [-- <guest-args>...]
-	ranel run <path-to-elf> [options] [-- <guest-args>...]
+	ranel win-demo [options] [-- <guest-args>...]
+	ranel run <path-to-elf-or-exe> [options] [-- <guest-args>...]
 
 Options:
 	--ram <size>              Guest RAM limit (e.g. 512K, 16M; default: 16M)
@@ -155,14 +156,15 @@ Unsupported syscalls are logged in `--verbose` mode and return `-ENOSYS` (`-38`)
     ├── oom/                  # sys_brk RAM exhaustion test
     ├── std-app/              # Full Rust std + tmpfs musl test binary
     ├── phase5-test/          # argv, env, stdin, mount, output, deterministic test
-    └── phase6-test/          # dirs, file mmap, pipe/dup2, eventfd/epoll, signals test
+    ├── phase6-test/          # dirs, file mmap, pipe/dup2, eventfd/epoll, signals test
+    └── win-hello/            # Standalone Windows PE32+ console .exe test guest
 ```
 
 ## Current Limitations
 
 - **Single-process, static binaries only:** No `fork`/`clone` scheduler, no dynamic linker (`ld-linux`), and no shared `.so` loading.
 - **No networking:** Network syscalls are unimplemented by design; opt-in VirtIO networking is planned for a later phase.
-- **No Windows PE (`.exe`) support yet:** Only Linux ELF64 binaries are loaded; PE32+ + minimal Win32 shim support is scoped in [ROADMAP.md](ROADMAP.md).
+- **Windows PE32+ scope:** Covers standalone console `.exe` binaries using core `kernel32` APIs; full GUI, `.NET`, and multi-DLL MSVC UCRT graphs are out of scope.
 - **Software emulation:** QEMU currently launches with TCG (`-accel` auto-detection for WHPX/KVM is planned).
 
 See [ROADMAP.md](ROADMAP.md) for the full technical plan from initial boot to production packaging.
