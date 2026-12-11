@@ -1,3 +1,6 @@
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Mutex;
 use x86_64::structures::paging::mapper::{MappedFrame, TranslateResult};
 use x86_64::structures::paging::{
@@ -12,6 +15,8 @@ use crate::syscall::{USER_ADDR_MAX, USER_ADDR_MIN};
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 pub const DEFAULT_RAM_LIMIT_BYTES: u64 = 16 * 1024 * 1024;
+pub const FLAG_DETERMINISTIC: u64 = 1 << 0;
+
 pub const GUEST_BRK_MIN_BASE: u64 = 0x0000_0000_1000_0000;
 const GUEST_BRK_MAX_LIMIT: u64 = 0x0000_0000_2000_0000;
 const GUEST_MMAP_BASE: u64 = 0x0000_0000_2000_0000;
@@ -25,10 +30,60 @@ const PROT_EXEC: u64 = 0x4;
 const EINVAL: i64 = -22;
 const ENOMEM: i64 = -12;
 
+static DETERMINISTIC: AtomicBool = AtomicBool::new(false);
+static DET_PRNG_STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+static DET_CLOCK_MS: AtomicU64 = AtomicU64::new(1_000_000);
+
+pub fn set_deterministic(enabled: bool) {
+    DETERMINISTIC.store(enabled, Ordering::Relaxed);
+    DET_PRNG_STATE.store(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    DET_CLOCK_MS.store(1_000_000, Ordering::Relaxed);
+}
+
+pub fn next_random_bytes(dst: &mut [u8]) {
+    let mut state = if DETERMINISTIC.load(Ordering::Relaxed) {
+        DET_PRNG_STATE.load(Ordering::Relaxed)
+    } else {
+        (unsafe { core::arch::x86_64::_rdtsc() }) | 1
+    };
+    if state == 0 {
+        state = 0x9E37_79B9_7F4A_7C15;
+    }
+    for b in dst.iter_mut() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *b = state as u8;
+    }
+    if DETERMINISTIC.load(Ordering::Relaxed) {
+        DET_PRNG_STATE.store(state, Ordering::Relaxed);
+    }
+}
+
+pub fn clock_ms() -> u64 {
+    if DETERMINISTIC.load(Ordering::Relaxed) {
+        DET_CLOCK_MS.fetch_add(1, Ordering::Relaxed)
+    } else {
+        crate::timer::elapsed_ms()
+    }
+}
+
+pub struct MountedFile<'a> {
+    pub guest_path: String,
+    pub data: &'a [u8],
+    pub readonly: bool,
+}
+
 pub struct SandboxConfig<'a> {
     pub timeout_ms: u64,
     pub ram_limit_bytes: u64,
+    pub deterministic: bool,
     pub elf_bytes: &'a [u8],
+    pub stdin_bytes: &'a [u8],
+    pub argv: Vec<String>,
+    pub env: Vec<String>,
+    pub mounts: Vec<MountedFile<'a>>,
+    pub exports: Vec<String>,
 }
 
 fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
@@ -53,8 +108,139 @@ fn read_u64_le(bytes: &[u8], offset: usize) -> u64 {
     ])
 }
 
+struct MetaCursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> MetaCursor<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn read_u8(&mut self) -> Result<u8, &'static str> {
+        let b = *self.buf.get(self.pos).ok_or("RNL2 metadata truncated")?;
+        self.pos += 1;
+        Ok(b)
+    }
+
+    fn read_u32(&mut self) -> Result<u32, &'static str> {
+        let s = self
+            .buf
+            .get(self.pos..self.pos + 4)
+            .ok_or("RNL2 metadata truncated")?;
+        self.pos += 4;
+        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, &'static str> {
+        let s = self
+            .buf
+            .get(self.pos..self.pos + 8)
+            .ok_or("RNL2 metadata truncated")?;
+        self.pos += 8;
+        Ok(u64::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    }
+
+    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], &'static str> {
+        let end = self.pos.checked_add(len).ok_or("RNL2 metadata overflow")?;
+        let s = self
+            .buf
+            .get(self.pos..end)
+            .ok_or("RNL2 metadata truncated")?;
+        self.pos = end;
+        Ok(s)
+    }
+
+    fn read_string(&mut self) -> Result<String, &'static str> {
+        let len = self.read_u32()? as usize;
+        let bytes = self.read_bytes(len)?;
+        let s = core::str::from_utf8(bytes).map_err(|_| "RNL2 metadata invalid utf-8")?;
+        Ok(String::from(s))
+    }
+}
+
 pub fn parse_ramdisk(ramdisk: &[u8]) -> Result<SandboxConfig<'_>, &'static str> {
-    if ramdisk.len() >= 32 && &ramdisk[0..4] == b"RNL1" {
+    if ramdisk.len() >= 64 && &ramdisk[0..4] == b"RNL2" {
+        let version = read_u32_le(ramdisk, 4);
+        if version != 2 {
+            return Err("unsupported RNL2 ramdisk version");
+        }
+        let timeout_ms = read_u64_le(ramdisk, 8);
+        let raw_ram = read_u64_le(ramdisk, 16);
+        let flags = read_u64_le(ramdisk, 24);
+        let elf_len = read_u64_le(ramdisk, 32) as usize;
+        let stdin_len = read_u64_le(ramdisk, 40) as usize;
+        let meta_len = read_u64_le(ramdisk, 48) as usize;
+
+        let elf_end = 64usize.checked_add(elf_len).ok_or("RNL2 length overflow")?;
+        let stdin_end = elf_end
+            .checked_add(stdin_len)
+            .ok_or("RNL2 length overflow")?;
+        let meta_end = stdin_end
+            .checked_add(meta_len)
+            .ok_or("RNL2 length overflow")?;
+        if meta_end > ramdisk.len() {
+            return Err("RNL2 ramdisk truncated");
+        }
+
+        let elf_bytes = &ramdisk[64..elf_end];
+        let stdin_bytes = &ramdisk[elf_end..stdin_end];
+        let meta_bytes = &ramdisk[stdin_end..meta_end];
+
+        let mut cursor = MetaCursor::new(meta_bytes);
+        let argc = cursor.read_u32()? as usize;
+        let mut argv = Vec::with_capacity(argc);
+        for _ in 0..argc {
+            argv.push(cursor.read_string()?);
+        }
+
+        let envc = cursor.read_u32()? as usize;
+        let mut env = Vec::with_capacity(envc);
+        for _ in 0..envc {
+            env.push(cursor.read_string()?);
+        }
+
+        let mount_count = cursor.read_u32()? as usize;
+        let mut mounts = Vec::with_capacity(mount_count);
+        for _ in 0..mount_count {
+            let guest_path = cursor.read_string()?;
+            let data_len = cursor.read_u64()? as usize;
+            let data = cursor.read_bytes(data_len)?;
+            let readonly = cursor.read_u8()? != 0;
+            mounts.push(MountedFile {
+                guest_path,
+                data,
+                readonly,
+            });
+        }
+
+        let export_count = cursor.read_u32()? as usize;
+        let mut exports = Vec::with_capacity(export_count);
+        for _ in 0..export_count {
+            exports.push(cursor.read_string()?);
+        }
+
+        let ram_limit_bytes = if raw_ram == 0 {
+            DEFAULT_RAM_LIMIT_BYTES
+        } else {
+            raw_ram
+        };
+
+        Ok(SandboxConfig {
+            timeout_ms,
+            ram_limit_bytes,
+            deterministic: (flags & FLAG_DETERMINISTIC) != 0,
+            elf_bytes,
+            stdin_bytes,
+            argv,
+            env,
+            mounts,
+            exports,
+        })
+    } else if ramdisk.len() >= 32 && &ramdisk[0..4] == b"RNL1" {
         let version = read_u32_le(ramdisk, 4);
         if version != 1 {
             return Err("unsupported RNL1 ramdisk version");
@@ -74,13 +260,25 @@ pub fn parse_ramdisk(ramdisk: &[u8]) -> Result<SandboxConfig<'_>, &'static str> 
         Ok(SandboxConfig {
             timeout_ms,
             ram_limit_bytes,
+            deterministic: false,
             elf_bytes: &ramdisk[32..total],
+            stdin_bytes: &[],
+            argv: Vec::new(),
+            env: Vec::new(),
+            mounts: Vec::new(),
+            exports: Vec::new(),
         })
     } else if ramdisk.len() >= 4 && &ramdisk[0..4] == b"\x7fELF" {
         Ok(SandboxConfig {
             timeout_ms: DEFAULT_TIMEOUT_MS,
             ram_limit_bytes: DEFAULT_RAM_LIMIT_BYTES,
+            deterministic: false,
             elf_bytes: ramdisk,
+            stdin_bytes: &[],
+            argv: Vec::new(),
+            env: Vec::new(),
+            mounts: Vec::new(),
+            exports: Vec::new(),
         })
     } else {
         Err("unrecognized ramdisk format")
