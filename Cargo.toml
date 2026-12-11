@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["kernel", "ranel-cli", "guests/hello", "guests/fault", "guests/loop", "guests/oom", "guests/std-app"]
+default-members = ["ranel-cli"]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

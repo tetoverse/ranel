@@ -1,0 +1,178 @@
+#![no_std]
+#![no_main]
+#![feature(abi_x86_interrupt)]
+
+extern crate alloc;
+
+mod allocator;
+mod elf;
+mod gdt;
+mod interrupts;
+mod memory;
+mod qemu;
+mod sandbox;
+mod serial;
+mod syscall;
+mod timer;
+mod usermode;
+mod vfs;
+
+use alloc::{boxed::Box, string::String, vec::Vec};
+use bootloader_api::config::Mapping;
+use bootloader_api::{entry_point, BootInfo, BootloaderConfig};
+use core::fmt::Write;
+use core::panic::PanicInfo;
+use qemu::{exit_qemu, QemuExitCode};
+use uart_16550::SerialPort;
+use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
+use x86_64::VirtAddr;
+
+pub static BOOTLOADER_CONFIG: BootloaderConfig = {
+    let mut config = BootloaderConfig::new_default();
+    config.mappings.physical_memory = Some(Mapping::Dynamic);
+    config
+};
+
+entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
+
+fn enable_sse() {
+    unsafe {
+        Cr0::update(|flags| {
+            flags.remove(Cr0Flags::EMULATE_COPROCESSOR);
+            flags.insert(Cr0Flags::MONITOR_COPROCESSOR);
+        });
+        Cr4::update(|flags| {
+            flags.insert(Cr4Flags::OSFXSR | Cr4Flags::OSXMMEXCPT_ENABLE);
+        });
+    }
+}
+
+fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
+    enable_sse();
+    serial_println!("[ranel] kernel booted (Phase 4)");
+
+    gdt::init();
+    interrupts::init_idt();
+    timer::init_pic_and_pit();
+    serial_println!("[ranel] GDT, IDT, and PIT timer initialized");
+
+    x86_64::instructions::interrupts::int3();
+    serial_println!("[ranel] IDT breakpoint self-test passed");
+
+    let phys_mem_offset = VirtAddr::new(
+        boot_info
+            .physical_memory_offset
+            .into_option()
+            .expect("physical_memory_offset not mapped"),
+    );
+
+    let mut mapper = unsafe { memory::init(phys_mem_offset) };
+    let mut frame_allocator =
+        unsafe { memory::BootInfoFrameAllocator::init(&boot_info.memory_regions) };
+
+    let usable_mib = frame_allocator.usable_bytes() / (1024 * 1024);
+    serial_println!(
+        "[ranel] usable RAM: {} MiB ({} regions)",
+        usable_mib,
+        boot_info.memory_regions.len()
+    );
+
+    allocator::init_heap(&mut mapper, &mut frame_allocator).expect("heap initialization failed");
+    serial_println!(
+        "[ranel] heap initialized ({} KiB, {} frames allocated)",
+        allocator::HEAP_SIZE / 1024,
+        frame_allocator.allocated_frames()
+    );
+
+    let boxed = Box::new(42u64);
+    assert_eq!(*boxed, 42);
+
+    let mut nums = Vec::new();
+    for i in 1..=100u64 {
+        nums.push(i);
+    }
+    let vec_sum: u64 = nums.iter().sum();
+    assert_eq!(vec_sum, 5050);
+
+    let msg = String::from("ranel sandbox heap ok");
+    serial_println!(
+        "[ranel] heap self-test passed: box={}, vec_sum={}, msg=\"{}\"",
+        *boxed,
+        vec_sum,
+        msg
+    );
+
+    syscall::init();
+    serial_println!("[ranel] syscall/sysret initialized");
+
+    if let Some(ramdisk_addr) = boot_info.ramdisk_addr.into_option() {
+        if boot_info.ramdisk_len > 0 {
+            let ramdisk_bytes = unsafe {
+                core::slice::from_raw_parts(
+                    ramdisk_addr as *const u8,
+                    boot_info.ramdisk_len as usize,
+                )
+            };
+            let cfg = sandbox::parse_ramdisk(ramdisk_bytes).expect("invalid ramdisk");
+            serial_println!(
+                "[ranel] sandbox limits: timeout={} ms, ram={} KiB",
+                cfg.timeout_ms,
+                cfg.ram_limit_bytes / 1024
+            );
+            serial_println!(
+                "[ranel] loading guest ELF ({} bytes)...",
+                cfg.elf_bytes.len()
+            );
+            let loaded = elf::load_elf(
+                cfg.elf_bytes,
+                &mut mapper,
+                &mut frame_allocator,
+                phys_mem_offset,
+                cfg.ram_limit_bytes,
+            )
+            .expect("failed to load guest ELF");
+            let user_stack_top = usermode::prepare_user_stack(
+                &mut mapper,
+                &mut frame_allocator,
+                phys_mem_offset,
+                &loaded,
+            )
+            .expect("failed to map user stack");
+            let initial_pages = loaded.pages_mapped + usermode::USER_STACK_PAGES;
+            let entry_point = loaded.entry_point;
+            let elf_pages = loaded.pages_mapped;
+            let max_vaddr = loaded.max_vaddr;
+            vfs::init(cfg.ram_limit_bytes);
+            sandbox::init_runtime(
+                mapper,
+                frame_allocator,
+                phys_mem_offset,
+                cfg.ram_limit_bytes,
+                initial_pages,
+                max_vaddr,
+            );
+            timer::arm_timeout(cfg.timeout_ms);
+            serial_println!(
+                "[ranel] entering Ring 3 at {:#x} (stack {:#x}, {} ELF pages)",
+                entry_point,
+                user_stack_top,
+                elf_pages
+            );
+            serial_println!("---RANEL-GUEST-START---");
+            unsafe {
+                usermode::enter_usermode(entry_point, user_stack_top);
+            }
+        }
+    }
+
+    serial_println!("[ranel] no guest ELF provided; exiting cleanly");
+    exit_qemu(QemuExitCode::Success);
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! {
+    let mut serial = unsafe { SerialPort::new(0x3F8) };
+    serial.init();
+    let _ = writeln!(serial, "[ranel] PANIC: {}", info);
+    exit_qemu(QemuExitCode::KernelPanic);
+}

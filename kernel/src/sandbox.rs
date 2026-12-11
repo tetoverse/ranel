@@ -1,0 +1,406 @@
+use spin::Mutex;
+use x86_64::structures::paging::mapper::{MappedFrame, TranslateResult};
+use x86_64::structures::paging::{
+    FrameAllocator, Mapper, OffsetPageTable, Page, PageTableFlags, Size4KiB, Translate,
+};
+use x86_64::VirtAddr;
+
+use crate::memory::BootInfoFrameAllocator;
+use crate::qemu::{exit_qemu, QemuExitCode};
+use crate::serial_println;
+use crate::syscall::{USER_ADDR_MAX, USER_ADDR_MIN};
+
+pub const DEFAULT_TIMEOUT_MS: u64 = 5_000;
+pub const DEFAULT_RAM_LIMIT_BYTES: u64 = 16 * 1024 * 1024;
+pub const GUEST_BRK_MIN_BASE: u64 = 0x0000_0000_1000_0000;
+const GUEST_BRK_MAX_LIMIT: u64 = 0x0000_0000_2000_0000;
+const GUEST_MMAP_BASE: u64 = 0x0000_0000_2000_0000;
+const GUEST_MMAP_LIMIT: u64 = 0x0000_0000_6000_0000;
+
+const MAP_FIXED: u64 = 0x10;
+const MAP_ANONYMOUS: u64 = 0x20;
+const PROT_WRITE: u64 = 0x2;
+const PROT_EXEC: u64 = 0x4;
+
+const EINVAL: i64 = -22;
+const ENOMEM: i64 = -12;
+
+pub struct SandboxConfig<'a> {
+    pub timeout_ms: u64,
+    pub ram_limit_bytes: u64,
+    pub elf_bytes: &'a [u8],
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+        bytes[offset + 4],
+        bytes[offset + 5],
+        bytes[offset + 6],
+        bytes[offset + 7],
+    ])
+}
+
+pub fn parse_ramdisk(ramdisk: &[u8]) -> Result<SandboxConfig<'_>, &'static str> {
+    if ramdisk.len() >= 32 && &ramdisk[0..4] == b"RNL1" {
+        let version = read_u32_le(ramdisk, 4);
+        if version != 1 {
+            return Err("unsupported RNL1 ramdisk version");
+        }
+        let timeout_ms = read_u64_le(ramdisk, 8);
+        let raw_ram = read_u64_le(ramdisk, 16);
+        let elf_len = read_u64_le(ramdisk, 24) as usize;
+        let total = 32usize.checked_add(elf_len).ok_or("RNL1 length overflow")?;
+        if total > ramdisk.len() {
+            return Err("RNL1 ramdisk truncated");
+        }
+        let ram_limit_bytes = if raw_ram == 0 {
+            DEFAULT_RAM_LIMIT_BYTES
+        } else {
+            raw_ram
+        };
+        Ok(SandboxConfig {
+            timeout_ms,
+            ram_limit_bytes,
+            elf_bytes: &ramdisk[32..total],
+        })
+    } else if ramdisk.len() >= 4 && &ramdisk[0..4] == b"\x7fELF" {
+        Ok(SandboxConfig {
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+            ram_limit_bytes: DEFAULT_RAM_LIMIT_BYTES,
+            elf_bytes: ramdisk,
+        })
+    } else {
+        Err("unrecognized ramdisk format")
+    }
+}
+
+struct SandboxRuntime {
+    ram_limit_bytes: u64,
+    guest_mapped_bytes: u64,
+    brk_base: u64,
+    brk_current: u64,
+    brk_mapped_end: u64,
+    mmap_next: u64,
+    mapper: OffsetPageTable<'static>,
+    frame_allocator: BootInfoFrameAllocator,
+    phys_mem_offset: VirtAddr,
+}
+
+static RUNTIME: Mutex<Option<SandboxRuntime>> = Mutex::new(None);
+
+pub fn init_runtime(
+    mapper: OffsetPageTable<'static>,
+    frame_allocator: BootInfoFrameAllocator,
+    phys_mem_offset: VirtAddr,
+    ram_limit_bytes: u64,
+    initial_guest_pages: usize,
+    elf_max_vaddr: u64,
+) {
+    let initial_bytes = (initial_guest_pages as u64).saturating_mul(4096);
+    if initial_bytes > ram_limit_bytes {
+        serial_println!(
+            "[ranel] SANDBOX KILLED: Out of Memory during load (used {} KiB, limit {} KiB)",
+            initial_bytes / 1024,
+            ram_limit_bytes / 1024
+        );
+        exit_qemu(QemuExitCode::OutOfMemory);
+    }
+
+    let aligned_elf_end = (elf_max_vaddr.saturating_add(4095)) & !4095;
+    let brk_base = GUEST_BRK_MIN_BASE.max(aligned_elf_end);
+
+    *RUNTIME.lock() = Some(SandboxRuntime {
+        ram_limit_bytes,
+        guest_mapped_bytes: initial_bytes,
+        brk_base,
+        brk_current: brk_base,
+        brk_mapped_end: brk_base,
+        mmap_next: GUEST_MMAP_BASE,
+        mapper,
+        frame_allocator,
+        phys_mem_offset,
+    });
+}
+
+pub fn guest_used_kib() -> u64 {
+    RUNTIME
+        .lock()
+        .as_ref()
+        .map(|rt| rt.guest_mapped_bytes / 1024)
+        .unwrap_or(0)
+}
+
+pub fn sys_brk(new_brk: u64) -> i64 {
+    let mut guard = RUNTIME.lock();
+    let Some(rt) = guard.as_mut() else {
+        return -12;
+    };
+
+    if new_brk == 0 {
+        return rt.brk_current as i64;
+    }
+    if new_brk < rt.brk_base || new_brk > GUEST_BRK_MAX_LIMIT {
+        return rt.brk_current as i64;
+    }
+    if new_brk <= rt.brk_mapped_end {
+        rt.brk_current = new_brk;
+        return new_brk as i64;
+    }
+
+    let new_mapped_end = (new_brk + 4095) & !4095;
+    let needed_bytes = new_mapped_end - rt.brk_mapped_end;
+    let total_bytes = rt.guest_mapped_bytes.saturating_add(needed_bytes);
+    if total_bytes > rt.ram_limit_bytes {
+        serial_println!(
+            "[ranel] SANDBOX KILLED: Out of Memory (requested {} KiB, limit {} KiB)",
+            total_bytes / 1024,
+            rt.ram_limit_bytes / 1024
+        );
+        drop(guard);
+        exit_qemu(QemuExitCode::OutOfMemory);
+    }
+
+    let start_page = Page::<Size4KiB>::containing_address(VirtAddr::new(rt.brk_mapped_end));
+    let end_page = Page::<Size4KiB>::containing_address(VirtAddr::new(new_mapped_end - 1));
+    let leaf_flags = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::USER_ACCESSIBLE
+        | PageTableFlags::NO_EXECUTE;
+    let parent_flags =
+        PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
+
+    for page in Page::range_inclusive(start_page, end_page) {
+        let Some(frame) = rt.frame_allocator.allocate_frame() else {
+            serial_println!(
+                "[ranel] SANDBOX KILLED: Out of Memory (host physical frames exhausted)"
+            );
+            drop(guard);
+            exit_qemu(QemuExitCode::OutOfMemory);
+        };
+        let frame_virt = rt.phys_mem_offset + frame.start_address().as_u64();
+        unsafe {
+            core::ptr::write_bytes(frame_virt.as_mut_ptr::<u8>(), 0, 4096);
+            if rt
+                .mapper
+                .map_to_with_table_flags(
+                    page,
+                    frame,
+                    leaf_flags,
+                    parent_flags,
+                    &mut rt.frame_allocator,
+                )
+                .is_err()
+            {
+                serial_println!("[ranel] SANDBOX KILLED: Out of Memory (page table map failed)");
+                drop(guard);
+                exit_qemu(QemuExitCode::OutOfMemory);
+            }
+        }
+        x86_64::instructions::tlb::flush(page.start_address());
+    }
+
+    rt.guest_mapped_bytes = total_bytes;
+    rt.brk_mapped_end = new_mapped_end;
+    rt.brk_current = new_brk;
+    new_brk as i64
+}
+
+fn flags_from_prot(prot: u64) -> PageTableFlags {
+    if prot == 0 {
+        return PageTableFlags::USER_ACCESSIBLE | PageTableFlags::NO_EXECUTE;
+    }
+    let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+    if (prot & PROT_WRITE) != 0 {
+        flags |= PageTableFlags::WRITABLE;
+    }
+    if (prot & PROT_EXEC) == 0 {
+        flags |= PageTableFlags::NO_EXECUTE;
+    }
+    flags
+}
+
+pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, _fd: u64, _offset: u64) -> i64 {
+    if len == 0 || (flags & MAP_ANONYMOUS) == 0 {
+        return EINVAL;
+    }
+
+    let Some(aligned_len) = len.checked_add(4095).map(|v| v & !4095) else {
+        return ENOMEM;
+    };
+
+    let mut guard = RUNTIME.lock();
+    let Some(rt) = guard.as_mut() else {
+        return ENOMEM;
+    };
+
+    let base = if (flags & MAP_FIXED) != 0 {
+        if (addr & 4095) != 0 || addr < USER_ADDR_MIN {
+            return EINVAL;
+        }
+        let Some(end) = addr.checked_add(aligned_len) else {
+            return ENOMEM;
+        };
+        if end > USER_ADDR_MAX {
+            return ENOMEM;
+        }
+        addr
+    } else {
+        let candidate = if addr >= GUEST_MMAP_BASE
+            && (addr & 4095) == 0
+            && addr.checked_add(aligned_len).is_some_and(|e| e <= GUEST_MMAP_LIMIT)
+            && addr >= rt.mmap_next
+        {
+            addr
+        } else {
+            rt.mmap_next
+        };
+        let Some(end) = candidate.checked_add(aligned_len) else {
+            return ENOMEM;
+        };
+        if end > GUEST_MMAP_LIMIT {
+            return ENOMEM;
+        }
+        rt.mmap_next = end;
+        candidate
+    };
+
+    let start_page = Page::<Size4KiB>::containing_address(VirtAddr::new(base));
+    let end_page = Page::<Size4KiB>::containing_address(VirtAddr::new(base + aligned_len - 1));
+    let leaf_flags = flags_from_prot(prot);
+    let parent_flags =
+        PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
+
+    for page in Page::range_inclusive(start_page, end_page) {
+        match rt.mapper.translate(page.start_address()) {
+            TranslateResult::NotMapped => {
+                let next_total = rt.guest_mapped_bytes.saturating_add(4096);
+                if next_total > rt.ram_limit_bytes {
+                    serial_println!(
+                        "[ranel] SANDBOX KILLED: Out of Memory (mmap requested {} KiB, limit {} KiB)",
+                        next_total / 1024,
+                        rt.ram_limit_bytes / 1024
+                    );
+                    drop(guard);
+                    exit_qemu(QemuExitCode::OutOfMemory);
+                }
+                let Some(frame) = rt.frame_allocator.allocate_frame() else {
+                    serial_println!(
+                        "[ranel] SANDBOX KILLED: Out of Memory (host physical frames exhausted)"
+                    );
+                    drop(guard);
+                    exit_qemu(QemuExitCode::OutOfMemory);
+                };
+                let frame_virt = rt.phys_mem_offset + frame.start_address().as_u64();
+                unsafe {
+                    core::ptr::write_bytes(frame_virt.as_mut_ptr::<u8>(), 0, 4096);
+                    if rt
+                        .mapper
+                        .map_to_with_table_flags(
+                            page,
+                            frame,
+                            leaf_flags,
+                            parent_flags,
+                            &mut rt.frame_allocator,
+                        )
+                        .is_err()
+                    {
+                        return ENOMEM;
+                    }
+                }
+                x86_64::instructions::tlb::flush(page.start_address());
+                rt.guest_mapped_bytes = next_total;
+            }
+            TranslateResult::Mapped {
+                frame: MappedFrame::Size4KiB(existing_frame),
+                ..
+            } => {
+                let frame_virt = rt.phys_mem_offset + existing_frame.start_address().as_u64();
+                unsafe {
+                    core::ptr::write_bytes(frame_virt.as_mut_ptr::<u8>(), 0, 4096);
+                    let _ = rt.mapper.update_flags(page, leaf_flags);
+                }
+                x86_64::instructions::tlb::flush(page.start_address());
+            }
+            _ => return ENOMEM,
+        }
+    }
+
+    base as i64
+}
+
+pub fn sys_munmap(addr: u64, len: u64) -> i64 {
+    if len == 0 || (addr & 4095) != 0 || addr < USER_ADDR_MIN {
+        return EINVAL;
+    }
+    let Some(aligned_len) = len.checked_add(4095).map(|v| v & !4095) else {
+        return EINVAL;
+    };
+    let Some(end) = addr.checked_add(aligned_len) else {
+        return EINVAL;
+    };
+    if end > USER_ADDR_MAX {
+        return EINVAL;
+    }
+
+    let mut guard = RUNTIME.lock();
+    let Some(rt) = guard.as_mut() else {
+        return EINVAL;
+    };
+
+    let start_page = Page::<Size4KiB>::containing_address(VirtAddr::new(addr));
+    let end_page = Page::<Size4KiB>::containing_address(VirtAddr::new(end - 1));
+    for page in Page::range_inclusive(start_page, end_page) {
+        if let Ok((_frame, flush)) = rt.mapper.unmap(page) {
+            flush.flush();
+            rt.guest_mapped_bytes = rt.guest_mapped_bytes.saturating_sub(4096);
+        }
+    }
+    0
+}
+
+pub fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
+    if len == 0 || (addr & 4095) != 0 || addr < USER_ADDR_MIN {
+        return EINVAL;
+    }
+    let Some(aligned_len) = len.checked_add(4095).map(|v| v & !4095) else {
+        return EINVAL;
+    };
+    let Some(end) = addr.checked_add(aligned_len) else {
+        return EINVAL;
+    };
+    if end > USER_ADDR_MAX {
+        return EINVAL;
+    }
+
+    let mut guard = RUNTIME.lock();
+    let Some(rt) = guard.as_mut() else {
+        return EINVAL;
+    };
+
+    let flags = flags_from_prot(prot);
+    let start_page = Page::<Size4KiB>::containing_address(VirtAddr::new(addr));
+    let end_page = Page::<Size4KiB>::containing_address(VirtAddr::new(end - 1));
+    for page in Page::range_inclusive(start_page, end_page) {
+        if let TranslateResult::Mapped { .. } = rt.mapper.translate(page.start_address()) {
+            unsafe {
+                if let Ok(flush) = rt.mapper.update_flags(page, flags) {
+                    flush.flush();
+                }
+            }
+        }
+    }
+    0
+}
