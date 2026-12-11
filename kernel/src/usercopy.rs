@@ -144,3 +144,50 @@ pub fn read_user_cstr(user_ptr: u64, max_len: usize) -> Result<String, i64> {
     }
     Err(ENAMETOOLONG)
 }
+
+pub fn read_user_utf16(user_ptr: u64, max_chars: usize) -> Result<String, i64> {
+    if !(USER_ADDR_MIN..USER_ADDR_MAX).contains(&user_ptr) {
+        return Err(EFAULT);
+    }
+    let mut units = Vec::new();
+    for i in 0..max_chars {
+        let addr = user_ptr.checked_add((i as u64) * 2).ok_or(EFAULT)?;
+        let unit = read_user_val::<u16>(addr)?;
+        if unit == 0 {
+            let decoded: String = char::decode_utf16(units.into_iter())
+                .map(|r| r.unwrap_or('\u{FFFD}'))
+                .collect();
+            return Ok(decoded);
+        }
+        units.push(unit);
+    }
+    Err(ENAMETOOLONG)
+}
+
+pub fn write_user_utf16(user_ptr: u64, max_chars: usize, s: &str) -> Result<usize, i64> {
+    if max_chars == 0 {
+        return Err(EINVAL);
+    }
+    let units: Vec<u16> = s.encode_utf16().take(max_chars - 1).collect();
+    let written = units.len();
+    let mut bytes = Vec::with_capacity((written + 1) * 2);
+    for u in units {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+    copy_to_user(user_ptr, &bytes)?;
+    Ok(written)
+}
+
+pub fn write_user_cstr(user_ptr: u64, max_bytes: usize, s: &str) -> Result<usize, i64> {
+    if max_bytes == 0 {
+        return Err(EINVAL);
+    }
+    let raw = s.as_bytes();
+    let n = raw.len().min(max_bytes - 1);
+    let mut bytes = Vec::with_capacity(n + 1);
+    bytes.extend_from_slice(&raw[..n]);
+    bytes.push(0);
+    copy_to_user(user_ptr, &bytes)?;
+    Ok(n)
+}
