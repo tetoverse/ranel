@@ -49,7 +49,7 @@ fn enable_sse() {
 
 fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     enable_sse();
-    serial_println!("[ranel] kernel booted (Phase 4)");
+    serial_println!("[ranel] kernel booted (Phase 5)");
 
     gdt::init();
     interrupts::init_idt();
@@ -114,10 +114,12 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                 )
             };
             let cfg = sandbox::parse_ramdisk(ramdisk_bytes).expect("invalid ramdisk");
+            sandbox::set_deterministic(cfg.deterministic);
             serial_println!(
-                "[ranel] sandbox limits: timeout={} ms, ram={} KiB",
+                "[ranel] sandbox limits: timeout={} ms, ram={} KiB, deterministic={}",
                 cfg.timeout_ms,
-                cfg.ram_limit_bytes / 1024
+                cfg.ram_limit_bytes / 1024,
+                cfg.deterministic
             );
             serial_println!(
                 "[ranel] loading guest ELF ({} bytes)...",
@@ -136,6 +138,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                 &mut frame_allocator,
                 phys_mem_offset,
                 &loaded,
+                &cfg.argv,
+                &cfg.env,
+                cfg.deterministic,
             )
             .expect("failed to map user stack");
             let initial_pages = loaded.pages_mapped + usermode::USER_STACK_PAGES;
@@ -143,6 +148,11 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             let elf_pages = loaded.pages_mapped;
             let max_vaddr = loaded.max_vaddr;
             vfs::init(cfg.ram_limit_bytes);
+            vfs::set_stdin(cfg.stdin_bytes);
+            for m in &cfg.mounts {
+                vfs::mount_file(&m.guest_path, m.data, m.readonly);
+            }
+            vfs::set_exports(&cfg.exports);
             sandbox::init_runtime(
                 mapper,
                 frame_allocator,
