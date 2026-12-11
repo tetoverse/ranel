@@ -16,6 +16,8 @@ const FLAG_AUDIT: u64 = 1 << 4;
 const FLAG_INSPECT: u64 = 1 << 5;
 const FLAG_ALLOW_UNKNOWN_APIS: u64 = 1 << 6;
 const FLAG_STEALTH: u64 = 1 << 7;
+const FLAG_SCREENSHOT: u64 = 1 << 8;
+const FLAG_GUI: u64 = 1 << 9;
 
 #[derive(Clone, Copy)]
 enum PolicyArg {
@@ -50,6 +52,8 @@ enum Mode {
     StdDemo,
     WinDemo,
     WasmDemo,
+    GuiDemo,
+    WinGuiDemo,
     Snapshot,
     Inspect(PathBuf),
     Run(PathBuf),
@@ -88,6 +92,8 @@ struct CliOptions {
     allow_unknown_apis: bool,
     stealth: bool,
     report_json: Option<PathBuf>,
+    gui_mode: Option<String>,
+    screenshot_path: Option<PathBuf>,
     stdin_file: Option<PathBuf>,
     env: Vec<String>,
     mounts: Vec<MountSpec>,
@@ -108,6 +114,9 @@ fn build_target(
     let mut cmd = Command::new("cargo");
     cmd.current_dir(workspace_root)
         .args(["build", "-p", package, "--target", target]);
+    if package == "ranel-guest-win-gui" {
+        cmd.env("RUSTFLAGS", "-C target-feature=+crt-static");
+    }
     if release {
         cmd.arg("--release");
     }
@@ -221,6 +230,7 @@ fn normalize_guest_path(raw: &str) -> String {
 
 fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
     let mut timeout_ms = DEFAULT_TIMEOUT_MS;
+    let mut explicit_timeout = false;
     let mut ram_limit_bytes = DEFAULT_RAM_LIMIT_BYTES;
     let mut verbose = false;
     let mut help = false;
@@ -234,6 +244,8 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
     let mut allow_unknown_apis = false;
     let mut stealth = false;
     let mut report_json = None;
+    let mut gui_mode: Option<String> = None;
+    let mut screenshot_path: Option<PathBuf> = None;
     let mut stdin_file = None;
     let mut env = Vec::new();
     let mut mounts = Vec::new();
@@ -281,6 +293,28 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
         }
         if arg == "--stealth" {
             stealth = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--gui" {
+            gui_mode = Some(String::from("sdl"));
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--gui=") {
+            gui_mode = Some(val.to_string());
+            i += 1;
+            continue;
+        }
+        if arg == "--screenshot" {
+            i += 1;
+            let val = args.get(i).ok_or("--screenshot requires <path.png>")?;
+            screenshot_path = Some(PathBuf::from(val));
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--screenshot=") {
+            screenshot_path = Some(PathBuf::from(val));
             i += 1;
             continue;
         }
@@ -372,11 +406,13 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
             i += 1;
             let val = args.get(i).ok_or("--timeout requires a value")?;
             timeout_ms = parse_duration_ms(val)?;
+            explicit_timeout = true;
             i += 1;
             continue;
         }
         if let Some(val) = arg.strip_prefix("--timeout=") {
             timeout_ms = parse_duration_ms(val)?;
+            explicit_timeout = true;
             i += 1;
             continue;
         }
@@ -442,6 +478,8 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
                 || arg == "std-demo"
                 || arg == "win-demo"
                 || arg == "wasm-demo"
+                || arg == "gui-demo"
+                || arg == "win-gui-demo"
                 || arg == "snapshot"
                 || arg == "inspect"
                 || arg == "run")
@@ -484,6 +522,18 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
             }
             Mode::WasmDemo
         }
+        Some("gui-demo") => {
+            if let Some(extra) = positional {
+                return Err(format!("unexpected argument: {}", extra));
+            }
+            Mode::GuiDemo
+        }
+        Some("win-gui-demo") => {
+            if let Some(extra) = positional {
+                return Err(format!("unexpected argument: {}", extra));
+            }
+            Mode::WinGuiDemo
+        }
         Some("snapshot") => {
             if let Some(extra) = positional {
                 return Err(format!("unexpected argument: {}", extra));
@@ -498,6 +548,10 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
         }
         _ => unreachable!(),
     };
+
+    if gui_mode.is_some() && !explicit_timeout {
+        timeout_ms = 0;
+    }
 
     Ok(CliOptions {
         mode,
@@ -515,6 +569,8 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
         allow_unknown_apis,
         stealth,
         report_json,
+        gui_mode,
+        screenshot_path,
         stdin_file,
         env,
         mounts,
@@ -555,6 +611,8 @@ fn print_usage() {
          \tranel std-demo [options] [-- <guest-args>...]\n\
          \tranel win-demo [options] [-- <guest-args>...]\n\
          \tranel wasm-demo [options] [-- <guest-args>...]\n\
+         \tranel gui-demo [options] [-- <guest-args>...]\n\
+         \tranel win-gui-demo [options] [-- <guest-args>...]\n\
          \tranel snapshot [options]\n\
          \tranel inspect <path-to-exe-or-elf> [options] [-- <guest-args>...]\n\
          \tranel run <path-to-elf-or-exe> [options] [-- <guest-args>...]\n\
@@ -576,6 +634,8 @@ fn print_usage() {
          \t--allow-unknown-apis      Synthesize tracked fallback stubs for unknown Win32 DLL exports\n\
          \t--stealth                 Enable anti-analysis decoy responses\n\
          \t--report <file|->         Save behavioral inspection JSON report\n\
+         \t--gui[=sdl|gtk|vnc:PORT]  Open live QEMU graphical display window\n\
+         \t--screenshot <file.png>   Capture final framebuffer to a PNG file\n\
          \t-v, --verbose             Show bootloader and kernel diagnostic logs\n\
          \t-h, --help                Show this help message"
     );
@@ -811,6 +871,38 @@ fn main() -> ExitCode {
                 .join("release")
                 .join("ranel-guest-wasm")
         }
+        Mode::GuiDemo => {
+            if let Err(code) = build_target(
+                workspace_root,
+                "ranel-guest-gui",
+                "x86_64-unknown-linux-musl",
+                false,
+                opts.verbose,
+            ) {
+                return code;
+            }
+            workspace_root
+                .join("target")
+                .join("x86_64-unknown-linux-musl")
+                .join("debug")
+                .join("ranel-guest-gui")
+        }
+        Mode::WinGuiDemo => {
+            if let Err(code) = build_target(
+                workspace_root,
+                "ranel-guest-win-gui",
+                "x86_64-pc-windows-msvc",
+                false,
+                opts.verbose,
+            ) {
+                return code;
+            }
+            workspace_root
+                .join("target")
+                .join("x86_64-pc-windows-msvc")
+                .join("debug")
+                .join("ranel-guest-win-gui.exe")
+        }
         Mode::Run(ref p) | Mode::Inspect(ref p) => {
             let resolved = resolve_path(p);
             if !resolved.is_file() {
@@ -889,8 +981,17 @@ fn main() -> ExitCode {
     if opts.no_rwx {
         rnl_flags |= FLAG_NO_RWX;
     }
-    if opts.audit_json.is_some() || matches!(opts.mode, Mode::Inspect(_)) {
+    if opts.audit_json.is_some()
+        || matches!(opts.mode, Mode::Inspect(_))
+        || opts.screenshot_path.is_some()
+    {
         rnl_flags |= FLAG_AUDIT;
+    }
+    if opts.screenshot_path.is_some() {
+        rnl_flags |= FLAG_SCREENSHOT;
+    }
+    if opts.gui_mode.is_some() {
+        rnl_flags |= FLAG_GUI;
     }
     if matches!(opts.mode, Mode::Inspect(_)) {
         rnl_flags |= FLAG_INSPECT | FLAG_ALLOW_UNKNOWN_APIS | FLAG_STEALTH;
@@ -982,8 +1083,29 @@ fn main() -> ExitCode {
         format!("name=opt/ranel.payload,file={}", payload_path.display()),
         String::from("-serial"),
         String::from("stdio"),
-        String::from("-display"),
-        String::from("none"),
+    ]);
+    match opts.gui_mode.as_deref() {
+        Some("gtk") => {
+            qemu_args.extend([String::from("-display"), String::from("gtk")]);
+        }
+        Some(v) if v.starts_with("vnc:") => {
+            let port_num: u16 = v[4..].parse().unwrap_or(5900);
+            let disp = port_num.saturating_sub(5900);
+            qemu_args.extend([
+                String::from("-display"),
+                String::from("none"),
+                String::from("-vnc"),
+                format!("127.0.0.1:{}", disp),
+            ]);
+        }
+        Some(_) => {
+            qemu_args.extend([String::from("-display"), String::from("sdl")]);
+        }
+        None => {
+            qemu_args.extend([String::from("-display"), String::from("none")]);
+        }
+    }
+    qemu_args.extend([
         String::from("-no-reboot"),
         String::from("-device"),
         String::from("isa-debug-exit,iobase=0xf4,iosize=0x04"),
@@ -1003,6 +1125,8 @@ fn main() -> ExitCode {
     let mut active_export: Option<(String, Vec<u8>)> = None;
     let mut audit_json_line: Option<String> = None;
     let mut inspect_json_line: Option<String> = None;
+    let mut screenshot_dims: Option<(u32, u32)> = None;
+    let mut screenshot_rle: Vec<u8> = Vec::new();
 
     loop {
         line_buf.clear();
@@ -1091,6 +1215,28 @@ fn main() -> ExitCode {
             }
             continue;
         }
+        if let Some(dims) = line
+            .strip_prefix("---RANEL-SCREENSHOT-BEGIN ")
+            .and_then(|s| s.strip_suffix("---"))
+        {
+            if let Some((ws, hs)) = dims.split_once(' ') {
+                if let (Ok(w), Ok(h)) = (ws.parse::<u32>(), hs.parse::<u32>()) {
+                    screenshot_dims = Some((w, h));
+                    screenshot_rle.clear();
+                }
+            }
+            continue;
+        }
+        if let Some(hex) = line
+            .strip_prefix("---RANEL-SCREENSHOT-RLE ")
+            .and_then(|s| s.strip_suffix("---"))
+        {
+            let _ = decode_hex_into(hex, &mut screenshot_rle);
+            continue;
+        }
+        if line == "---RANEL-SCREENSHOT-END---" {
+            continue;
+        }
 
         if opts.verbose {
             println!("{}", line);
@@ -1163,6 +1309,18 @@ fn main() -> ExitCode {
         }
         if matches!(opts.mode, Mode::Inspect(_)) {
             render_inspect_report(json_str);
+        }
+    }
+    if let (Some(ref png_path), Some((w, h))) = (&opts.screenshot_path, screenshot_dims) {
+        let rgb = decode_rle_rgb24(&screenshot_rle, w, h);
+        let resolved = resolve_path(png_path);
+        if let Some(parent) = resolved.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Err(e) = write_png_rgb24(&resolved, w, h, &rgb) {
+            eprintln!("[ranel] failed to write --screenshot {}: {}", resolved.display(), e);
+        } else {
+            println!("[ranel] screenshot saved to {} ({}x{})", resolved.display(), w, h);
         }
     }
     let stats_suffix = exit_stats
@@ -1640,4 +1798,93 @@ fn render_inspect_report(json_str: &str) {
             }
         }
     }
+}
+
+fn decode_rle_rgb24(rle: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let total = (w as usize) * (h as usize) * 3;
+    let mut out = Vec::with_capacity(total);
+    for chunk in rle.chunks_exact(4) {
+        let count = chunk[0] as usize;
+        let (r, g, b) = (chunk[1], chunk[2], chunk[3]);
+        for _ in 0..count {
+            if out.len() + 3 > total {
+                break;
+            }
+            out.push(r);
+            out.push(g);
+            out.push(b);
+        }
+    }
+    out.resize(total, 0);
+    out
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let mut a = 1u32;
+    let mut b = 0u32;
+    for &byte in data {
+        a = (a + byte as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(tag);
+    out.extend_from_slice(payload);
+    let c = crc32(&out[start..]);
+    out.extend_from_slice(&c.to_be_bytes());
+}
+
+fn write_png_rgb24(path: &Path, w: u32, h: u32, rgb: &[u8]) -> std::io::Result<()> {
+    let row_bytes = (w as usize) * 3;
+    let mut raw = Vec::with_capacity((row_bytes + 1) * (h as usize));
+    for y in 0..(h as usize) {
+        raw.push(0); // filter type 0 (None)
+        let start = y * row_bytes;
+        raw.extend_from_slice(&rgb[start..start + row_bytes]);
+    }
+
+    let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let mut off = 0usize;
+    while off < raw.len() {
+        let len = (raw.len() - off).min(65535);
+        let is_last = off + len >= raw.len();
+        zlib.push(u8::from(is_last));
+        let l16 = len as u16;
+        zlib.extend_from_slice(&l16.to_le_bytes());
+        zlib.extend_from_slice(&(!l16).to_le_bytes());
+        zlib.extend_from_slice(&raw[off..off + len]);
+        off += len;
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&w.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&h.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 2; // color type: RGB
+    push_png_chunk(&mut png, b"IHDR", &ihdr);
+    push_png_chunk(&mut png, b"IDAT", &zlib);
+    push_png_chunk(&mut png, b"IEND", &[]);
+    fs::write(path, &png)
 }
