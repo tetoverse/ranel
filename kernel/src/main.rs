@@ -11,6 +11,7 @@ mod elf;
 mod fw_cfg;
 mod gdt;
 mod hardening;
+mod inspect;
 mod interrupts;
 mod memory;
 mod pe;
@@ -25,6 +26,7 @@ mod usercopy;
 mod usermode;
 mod vfs;
 mod win32;
+mod winreg;
 
 use alloc::{boxed::Box, string::String, vec::Vec};
 use bootloader_api::config::Mapping;
@@ -59,7 +61,7 @@ fn enable_sse() {
 fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     enable_sse();
     let (smep, smap) = hardening::enable_cpu_protections();
-    serial_println!("[ranel] kernel booted (Phase 9)");
+    serial_println!("[ranel] kernel booted (Phase 10)");
     serial_println!("[ranel] CPU protections: SMEP={}, SMAP={}", smep, smap);
 
     gdt::init();
@@ -167,6 +169,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             let is_pe = cfg.elf_bytes.starts_with(b"MZ");
             sandbox::set_deterministic(cfg.deterministic);
             hardening::configure(cfg.policy, cfg.no_rwx);
+            inspect::init(cfg.inspect, cfg.allow_unknown_apis, cfg.stealth);
+            winreg::init();
+            win32::reset_runtime();
             audit::init(cfg.audit, if is_pe { "pe32+" } else { "elf64" });
             serial_println!(
                 "[ranel] sandbox limits: timeout={} ms, ram={} KiB, policy={}, no_rwx={}, deterministic={}",
@@ -197,6 +202,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                         phys_mem_offset,
                         loaded.load_base,
                         &cfg.argv,
+                        &cfg.env,
                     )
                     .expect("failed to initialize Win32 runtime");
                     let user_rsp = usermode::prepare_windows_stack(
