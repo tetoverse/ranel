@@ -381,7 +381,7 @@ extern "C" fn syscall_dispatch(
             if let Err(e) = validate_user_range(arg2, 16) {
                 return e;
             }
-            let ms = crate::timer::elapsed_ms();
+            let ms = crate::sandbox::clock_ms();
             let tv_sec = (ms / 1000) as i64;
             let tv_nsec = ((ms % 1000) * 1_000_000) as i64;
             unsafe {
@@ -426,18 +426,13 @@ extern "C" fn syscall_dispatch(
             if let Err(e) = validate_user_range(arg1, len) {
                 return e;
             }
-            let mut state = unsafe { core::arch::x86_64::_rdtsc() } | 1;
             let dst = unsafe { core::slice::from_raw_parts_mut(arg1 as *mut u8, len as usize) };
-            for b in dst.iter_mut() {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                *b = state as u8;
-            }
+            crate::sandbox::next_random_bytes(dst);
             len as i64
         }
         SYS_STATX => ENOSYS,
         SYS_EXIT | SYS_EXIT_GROUP => {
+            crate::vfs::emit_exports();
             serial_println!(
                 "[ranel] guest exited with status {} (elapsed {} ms, ram {} KiB)",
                 arg1,
