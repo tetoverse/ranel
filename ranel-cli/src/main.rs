@@ -797,18 +797,7 @@ fn main() -> ExitCode {
             if let Some((path, _len)) = rest.rsplit_once(' ') {
                 active_export = Some((path.to_string(), Vec::new()));
             }
-            if let Some(json_payload) = line
-            .strip_prefix("---RANEL-AUDIT-JSON ")
-            .and_then(|s| s.strip_suffix("---"))
-        {
-            audit_json_line = Some(json_payload.to_string());
             if opts.verbose {
-                println!("{}", line);
-            }
-            continue;
-        }
-
-        if opts.verbose {
                 println!("{}", line);
             }
             continue;
@@ -822,18 +811,7 @@ fn main() -> ExitCode {
                     eprintln!("[ranel] export decode error: {}", e);
                 }
             }
-            if let Some(json_payload) = line
-            .strip_prefix("---RANEL-AUDIT-JSON ")
-            .and_then(|s| s.strip_suffix("---"))
-        {
-            audit_json_line = Some(json_payload.to_string());
             if opts.verbose {
-                println!("{}", line);
-            }
-            continue;
-        }
-
-        if opts.verbose {
                 println!("{}", line);
             }
             continue;
@@ -853,18 +831,7 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            if let Some(json_payload) = line
-            .strip_prefix("---RANEL-AUDIT-JSON ")
-            .and_then(|s| s.strip_suffix("---"))
-        {
-            audit_json_line = Some(json_payload.to_string());
             if opts.verbose {
-                println!("{}", line);
-            }
-            continue;
-        }
-
-        if opts.verbose {
                 println!("{}", line);
             }
             continue;
@@ -874,18 +841,7 @@ fn main() -> ExitCode {
             .and_then(|s| s.strip_suffix("---"))
         {
             eprintln!("[ranel] warning: --output file not found in sandbox: {}", missing_path);
-            if let Some(json_payload) = line
-            .strip_prefix("---RANEL-AUDIT-JSON ")
-            .and_then(|s| s.strip_suffix("---"))
-        {
-            audit_json_line = Some(json_payload.to_string());
             if opts.verbose {
-                println!("{}", line);
-            }
-            continue;
-        }
-
-        if opts.verbose {
                 println!("{}", line);
             }
             continue;
