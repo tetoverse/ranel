@@ -407,6 +407,57 @@ fn handle_sendfile(out_fd: u64, in_fd: u64, offset_ptr: u64, count: u64) -> i64 
     total
 }
 
+fn handle_ioctl(fd: u64, req: u64, argp: u64) -> i64 {
+    if crate::vfs::is_framebuffer_fd(fd) {
+        let Some(fb) = crate::fb::info() else {
+            return EINVAL;
+        };
+        match req {
+            0x4600 => {
+                // FBIOGET_VSCREENINFO (160 bytes)
+                let mut vinfo = [0u8; 160];
+                vinfo[0..4].copy_from_slice(&fb.width.to_le_bytes());
+                vinfo[4..8].copy_from_slice(&fb.height.to_le_bytes());
+                vinfo[8..12].copy_from_slice(&fb.width.to_le_bytes());
+                vinfo[12..16].copy_from_slice(&fb.height.to_le_bytes());
+                vinfo[24..28].copy_from_slice(&(fb.bpp * 8).to_le_bytes());
+                let (r_off, g_off, b_off) = if fb.is_bgr { (16u32, 8u32, 0u32) } else { (0u32, 8u32, 16u32) };
+                vinfo[32..36].copy_from_slice(&r_off.to_le_bytes());
+                vinfo[36..40].copy_from_slice(&8u32.to_le_bytes());
+                vinfo[44..48].copy_from_slice(&g_off.to_le_bytes());
+                vinfo[48..52].copy_from_slice(&8u32.to_le_bytes());
+                vinfo[56..60].copy_from_slice(&b_off.to_le_bytes());
+                vinfo[60..64].copy_from_slice(&8u32.to_le_bytes());
+                match copy_to_user(argp, &vinfo) {
+                    Ok(()) => 0,
+                    Err(e) => e,
+                }
+            }
+            0x4601 => 0, // FBIOPUT_VSCREENINFO
+            0x4602 => {
+                // FBIOGET_FSCREENINFO (68 bytes)
+                let mut finfo = [0u8; 68];
+                let id = b"ranel-fb";
+                finfo[0..id.len()].copy_from_slice(id);
+                finfo[16..24].copy_from_slice(&fb.phys_addr.to_le_bytes());
+                finfo[24..28].copy_from_slice(&(fb.byte_len as u32).to_le_bytes());
+                finfo[28..32].copy_from_slice(&0u32.to_le_bytes()); // FB_TYPE_PACKED_PIXELS
+                finfo[36..40].copy_from_slice(&2u32.to_le_bytes()); // FB_VISUAL_TRUECOLOR
+                finfo[48..52].copy_from_slice(&(fb.stride * fb.bpp).to_le_bytes());
+                match copy_to_user(argp, &finfo) {
+                    Ok(()) => 0,
+                    Err(e) => e,
+                }
+            }
+            _ => ENOTTY,
+        }
+    } else if crate::vfs::is_input_fd(fd) {
+        0
+    } else {
+        ENOTTY
+    }
+}
+
 fn write_rlimit(resource: u64, dst_ptr: u64) -> i64 {
     if dst_ptr == 0 {
         return EINVAL;
@@ -527,7 +578,7 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         SYS_RT_SIGACTION => crate::signal::sys_rt_sigaction(arg1, arg2, arg3),
         SYS_RT_SIGPROCMASK => crate::signal::sys_rt_sigprocmask(arg1, arg2, arg3),
         SYS_SIGALTSTACK => 0,
-        SYS_IOCTL => ENOTTY,
+        SYS_IOCTL => handle_ioctl(arg1, arg2, arg3),
         SYS_PREAD64 => {
             let len = arg3.min(65536) as usize;
             if len == 0 {
