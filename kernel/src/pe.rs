@@ -12,6 +12,7 @@ use crate::syscall::{USER_ADDR_MAX, USER_ADDR_MIN};
 use crate::win32::{resolve_or_stub, shim_addr_for_id};
 
 pub const PE_DEFAULT_BASE: u64 = 0x0000_0000_0040_0000;
+pub const WIN32_TLS_DATA_BASE: u64 = 0x0000_0000_0803_0000;
 
 const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
 const PE32_PLUS_MAGIC: u16 = 0x020B;
@@ -26,6 +27,7 @@ pub struct LoadedPe {
     pub pages_mapped: usize,
     pub max_vaddr: u64,
     pub imports_resolved: usize,
+    pub tls_block_addr: u64,
 }
 
 fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, &'static str> {
@@ -269,6 +271,14 @@ pub fn load_pe(
     } else {
         (0, 0)
     };
+    let (tls_rva, tls_size) = if num_rva_sizes > 9 {
+        (
+            read_u32(bytes, data_dir_off + 72)? as u64,
+            read_u32(bytes, data_dir_off + 76)? as u64,
+        )
+    } else {
+        (0, 0)
+    };
 
     let load_base = if reloc_rva != 0 && reloc_size != 0 {
         PE_DEFAULT_BASE
@@ -448,11 +458,70 @@ pub fn load_pe(
         return Err("PE entry point outside user address space");
     }
 
+    // Initialize implicit PE TLS block if present (data directory index 9)
+    let mut tls_block_addr = 0u64;
+    if tls_rva != 0 && tls_size >= 36 {
+        let tls_dir = load_base + tls_rva;
+        let start_raw = read_guest_u64(mapper, phys_mem_offset, tls_dir)?;
+        let end_raw = read_guest_u64(mapper, phys_mem_offset, tls_dir + 8)?;
+        let addr_of_index = read_guest_u64(mapper, phys_mem_offset, tls_dir + 16)?;
+        let zero_fill = read_guest_u32(mapper, phys_mem_offset, tls_dir + 32)? as u64;
+
+        if (USER_ADDR_MIN..USER_ADDR_MAX).contains(&addr_of_index) {
+            if let Ok(p) = guest_ptr(mapper, phys_mem_offset, addr_of_index) {
+                for off in 0..4u64 {
+                    if let Ok(bp) = guest_ptr(mapper, phys_mem_offset, addr_of_index + off) {
+                        unsafe { *bp = 0 };
+                    }
+                }
+                let _ = p;
+            }
+        }
+
+        let raw_len = end_raw.saturating_sub(start_raw);
+        let total_len = (raw_len + zero_fill).max(64).min(256 * 1024);
+        let tls_pages = (total_len as usize).div_ceil(4096);
+        let tls_flags = PageTableFlags::PRESENT
+            | PageTableFlags::WRITABLE
+            | PageTableFlags::USER_ACCESSIBLE
+            | PageTableFlags::NO_EXECUTE;
+        let parent_flags =
+            PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
+
+        for p_idx in 0..tls_pages {
+            let page_vaddr = WIN32_TLS_DATA_BASE + (p_idx as u64) * 4096;
+            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(page_vaddr));
+            let frame = frame_allocator
+                .allocate_frame()
+                .ok_or("out of physical frames for PE TLS")?;
+            let frame_virt = phys_mem_offset + frame.start_address().as_u64();
+            unsafe {
+                core::ptr::write_bytes(frame_virt.as_mut_ptr::<u8>(), 0, 4096);
+                mapper
+                    .map_to_with_table_flags(page, frame, tls_flags, parent_flags, frame_allocator)
+                    .map_err(|_| "failed to map PE TLS page")?
+                    .flush();
+            }
+            pages_mapped += 1;
+        }
+
+        for off in 0..raw_len {
+            if let (Ok(src_p), Ok(dst_p)) = (
+                guest_ptr(mapper, phys_mem_offset, start_raw + off),
+                guest_ptr(mapper, phys_mem_offset, WIN32_TLS_DATA_BASE + off),
+            ) {
+                unsafe { *dst_p = *src_p };
+            }
+        }
+        tls_block_addr = WIN32_TLS_DATA_BASE;
+    }
+
     Ok(LoadedPe {
         entry_point,
         load_base,
         pages_mapped,
         max_vaddr,
         imports_resolved,
+        tls_block_addr,
     })
 }
