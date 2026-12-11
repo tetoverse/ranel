@@ -1,4 +1,4 @@
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -15,35 +15,93 @@ const O_CREAT: u64 = 0o100;
 const O_EXCL: u64 = 0o200;
 const O_TRUNC: u64 = 0o1000;
 const O_APPEND: u64 = 0o2000;
+const O_DIRECTORY: u64 = 0o200000;
+
+const AT_FDCWD: i32 = -100;
+const AT_REMOVEDIR: u64 = 0x200;
 
 const SEEK_SET: u64 = 0;
 const SEEK_CUR: u64 = 1;
 const SEEK_END: u64 = 2;
 
+pub const POLLIN: u32 = 0x0001;
+pub const POLLOUT: u32 = 0x0004;
+pub const POLLERR: u32 = 0x0008;
+pub const POLLHUP: u32 = 0x0010;
+
+pub const EPOLL_CTL_ADD: u64 = 1;
+pub const EPOLL_CTL_DEL: u64 = 2;
+pub const EPOLL_CTL_MOD: u64 = 3;
+
 const ENOENT: i64 = -2;
 const EBADF: i64 = -9;
+const EAGAIN: i64 = -11;
 const EACCES: i64 = -13;
 const EEXIST: i64 = -17;
+const ENOTDIR: i64 = -20;
+const EISDIR: i64 = -21;
 const EINVAL: i64 = -22;
+const ESPIPE: i64 = -29;
 const EROFS: i64 = -30;
+const EPIPE: i64 = -32;
+const ENOTEMPTY: i64 = -39;
 
 struct VfsFile {
     data: Vec<u8>,
     readonly: bool,
 }
 
-struct OpenFile {
-    path: String,
-    offset: usize,
-    readable: bool,
-    writable: bool,
-    append: bool,
+struct PipeState {
+    buf: VecDeque<u8>,
+    readers: usize,
+    writers: usize,
+}
+
+enum HandleKind {
+    Stdin,
+    Stdout,
+    Stderr,
+    RegularFile {
+        path: String,
+        offset: usize,
+        readable: bool,
+        writable: bool,
+        append: bool,
+    },
+    Directory {
+        path: String,
+        entries: Vec<(String, bool)>,
+        cursor: usize,
+    },
+    PipeRead {
+        pipe_id: u64,
+    },
+    PipeWrite {
+        pipe_id: u64,
+    },
+    EventFd {
+        counter: u64,
+        nonblock: bool,
+    },
+    Epoll {
+        interests: BTreeMap<u64, (u32, u64)>,
+    },
+}
+
+struct Handle {
+    refcount: usize,
+    kind: HandleKind,
 }
 
 struct VfsState {
     files: BTreeMap<String, VfsFile>,
-    fds: BTreeMap<u64, OpenFile>,
-    next_fd: u64,
+    dirs: BTreeSet<String>,
+    cwd: String,
+    handles: BTreeMap<u64, Handle>,
+    fds: BTreeMap<u64, u64>,
+    pipes: BTreeMap<u64, PipeState>,
+    next_handle_id: u64,
+    next_pipe_id: u64,
     total_file_bytes: u64,
     ram_limit_bytes: u64,
     stdin_buf: Vec<u8>,
@@ -55,14 +113,239 @@ impl VfsState {
     const fn new() -> Self {
         Self {
             files: BTreeMap::new(),
+            dirs: BTreeSet::new(),
+            cwd: String::new(),
+            handles: BTreeMap::new(),
             fds: BTreeMap::new(),
-            next_fd: 3,
+            pipes: BTreeMap::new(),
+            next_handle_id: 3,
+            next_pipe_id: 1,
             total_file_bytes: 0,
             ram_limit_bytes: 16 * 1024 * 1024,
             stdin_buf: Vec::new(),
             stdin_offset: 0,
             export_paths: Vec::new(),
         }
+    }
+
+    fn alloc_handle(&mut self, kind: HandleKind) -> u64 {
+        let id = self.next_handle_id;
+        self.next_handle_id += 1;
+        self.handles.insert(id, Handle { refcount: 1, kind });
+        id
+    }
+
+    fn alloc_fd(&mut self, handle_id: u64, min_fd: u64) -> u64 {
+        let mut fd = min_fd;
+        while self.fds.contains_key(&fd) {
+            fd += 1;
+        }
+        self.fds.insert(fd, handle_id);
+        fd
+    }
+
+    fn close_fd_inner(&mut self, fd: u64) -> i64 {
+        let Some(handle_id) = self.fds.remove(&fd) else {
+            return EBADF;
+        };
+        let remove_handle = if let Some(h) = self.handles.get_mut(&handle_id) {
+            h.refcount = h.refcount.saturating_sub(1);
+            h.refcount == 0
+        } else {
+            false
+        };
+        if remove_handle {
+            if let Some(h) = self.handles.remove(&handle_id) {
+                match h.kind {
+                    HandleKind::PipeRead { pipe_id } => {
+                        let drop_pipe = if let Some(p) = self.pipes.get_mut(&pipe_id) {
+                            p.readers = p.readers.saturating_sub(1);
+                            p.readers == 0 && p.writers == 0
+                        } else {
+                            false
+                        };
+                        if drop_pipe {
+                            if let Some(p) = self.pipes.remove(&pipe_id) {
+                                self.total_file_bytes =
+                                    self.total_file_bytes.saturating_sub(p.buf.len() as u64);
+                            }
+                        }
+                    }
+                    HandleKind::PipeWrite { pipe_id } => {
+                        let drop_pipe = if let Some(p) = self.pipes.get_mut(&pipe_id) {
+                            p.writers = p.writers.saturating_sub(1);
+                            p.readers == 0 && p.writers == 0
+                        } else {
+                            false
+                        };
+                        if drop_pipe {
+                            if let Some(p) = self.pipes.remove(&pipe_id) {
+                                self.total_file_bytes =
+                                    self.total_file_bytes.saturating_sub(p.buf.len() as u64);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        0
+    }
+
+    fn ensure_ancestors(&mut self, path: &str) {
+        let mut cur = String::new();
+        let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.len() <= 1 {
+            return;
+        }
+        for part in &parts[..parts.len() - 1] {
+            cur.push('/');
+            cur.push_str(part);
+            self.dirs.insert(cur.clone());
+        }
+    }
+
+    fn dir_children(&self, dir_path: &str) -> Vec<(String, bool)> {
+        let mut out = Vec::new();
+        out.push((String::from("."), true));
+        out.push((String::from(".."), true));
+
+        let prefix = if dir_path == "/" {
+            String::from("/")
+        } else {
+            format!("{}/", dir_path)
+        };
+
+        for d in &self.dirs {
+            if d == dir_path {
+                continue;
+            }
+            if let Some(rest) = d.strip_prefix(&prefix) {
+                if !rest.is_empty() && !rest.contains('/') {
+                    out.push((String::from(rest), true));
+                }
+            }
+        }
+        for f in self.files.keys() {
+            if let Some(rest) = f.strip_prefix(&prefix) {
+                if !rest.is_empty() && !rest.contains('/') {
+                    out.push((String::from(rest), false));
+                }
+            }
+        }
+        out
+    }
+
+    fn check_ram_growth(&self, growth: u64) {
+        let new_total = self.total_file_bytes.saturating_add(growth);
+        if new_total > self.ram_limit_bytes {
+            serial_println!(
+                "[ranel] SANDBOX KILLED: Out of Memory (tmpfs limit {} KiB exceeded)",
+                self.ram_limit_bytes / 1024
+            );
+            exit_qemu(QemuExitCode::OutOfMemory);
+        }
+    }
+
+    fn resolve_path(&self, dirfd: i32, raw_path: &str) -> Result<String, i64> {
+        if raw_path.is_empty() {
+            return Err(ENOENT);
+        }
+        let base = if raw_path.starts_with('/') {
+            String::from("/")
+        } else if dirfd == AT_FDCWD {
+            if self.cwd.is_empty() {
+                String::from("/")
+            } else {
+                self.cwd.clone()
+            }
+        } else if dirfd < 0 {
+            return Err(EBADF);
+        } else {
+            let hid = *self.fds.get(&(dirfd as u64)).ok_or(EBADF)?;
+            let h = self.handles.get(&hid).ok_or(EBADF)?;
+            match &h.kind {
+                HandleKind::Directory { path, .. } => path.clone(),
+                _ => return Err(ENOTDIR),
+            }
+        };
+
+        let mut parts: Vec<&str> = base.split('/').filter(|s| !s.is_empty()).collect();
+        for seg in raw_path.split('/') {
+            match seg {
+                "" | "." => continue,
+                ".." => {
+                    parts.pop();
+                }
+                other => parts.push(other),
+            }
+        }
+        if parts.is_empty() {
+            Ok(String::from("/"))
+        } else {
+            Ok(format!("/{}", parts.join("/")))
+        }
+    }
+
+    fn parent_dir(path: &str) -> &str {
+        match path.rfind('/') {
+            Some(0) | None => "/",
+            Some(idx) => &path[..idx],
+        }
+    }
+
+    fn has_children(&self, dir_path: &str) -> bool {
+        let prefix = if dir_path == "/" {
+            String::from("/")
+        } else {
+            format!("{}/", dir_path)
+        };
+        self.dirs.iter().any(|d| d != dir_path && d.starts_with(&prefix))
+            || self.files.keys().any(|f| f.starts_with(&prefix))
+    }
+
+    fn readiness_for_fd(&self, fd: u64) -> Option<u32> {
+        let hid = *self.fds.get(&fd)?;
+        let h = self.handles.get(&hid)?;
+        let mask = match &h.kind {
+            HandleKind::Stdin => {
+                if self.stdin_offset < self.stdin_buf.len() {
+                    POLLIN
+                } else {
+                    POLLHUP
+                }
+            }
+            HandleKind::Stdout | HandleKind::Stderr => POLLOUT,
+            HandleKind::RegularFile { .. } | HandleKind::Directory { .. } => POLLIN | POLLOUT,
+            HandleKind::PipeRead { pipe_id } => {
+                let p = self.pipes.get(pipe_id)?;
+                let mut m = 0u32;
+                if !p.buf.is_empty() {
+                    m |= POLLIN;
+                }
+                if p.writers == 0 {
+                    m |= POLLHUP;
+                }
+                m
+            }
+            HandleKind::PipeWrite { pipe_id } => {
+                let p = self.pipes.get(pipe_id)?;
+                if p.readers == 0 {
+                    POLLERR | POLLHUP
+                } else {
+                    POLLOUT
+                }
+            }
+            HandleKind::EventFd { counter, .. } => {
+                let mut m = POLLOUT;
+                if *counter > 0 {
+                    m |= POLLIN;
+                }
+                m
+            }
+            HandleKind::Epoll { .. } => 0,
+        };
+        Some(mask)
     }
 }
 
@@ -71,8 +354,39 @@ static VFS: Mutex<VfsState> = Mutex::new(VfsState::new());
 pub fn init(ram_limit_bytes: u64) {
     let mut vfs = VFS.lock();
     vfs.files.clear();
+    vfs.dirs.clear();
+    vfs.dirs.insert(String::from("/"));
+    vfs.dirs.insert(String::from("/tmp"));
+    vfs.cwd = String::from("/");
+    vfs.handles.clear();
     vfs.fds.clear();
-    vfs.next_fd = 3;
+    vfs.pipes.clear();
+    vfs.handles.insert(
+        0,
+        Handle {
+            refcount: 1,
+            kind: HandleKind::Stdin,
+        },
+    );
+    vfs.handles.insert(
+        1,
+        Handle {
+            refcount: 1,
+            kind: HandleKind::Stdout,
+        },
+    );
+    vfs.handles.insert(
+        2,
+        Handle {
+            refcount: 1,
+            kind: HandleKind::Stderr,
+        },
+    );
+    vfs.fds.insert(0, 0);
+    vfs.fds.insert(1, 1);
+    vfs.fds.insert(2, 2);
+    vfs.next_handle_id = 3;
+    vfs.next_pipe_id = 1;
     vfs.total_file_bytes = 0;
     vfs.ram_limit_bytes = ram_limit_bytes;
     vfs.stdin_buf.clear();
@@ -88,10 +402,11 @@ pub fn set_stdin(data: &[u8]) {
 }
 
 pub fn mount_file(raw_path: &str, data: &[u8], readonly: bool) {
-    let Ok(path) = normalize_path(raw_path) else {
+    let mut vfs = VFS.lock();
+    let Ok(path) = vfs.resolve_path(AT_FDCWD, raw_path) else {
         return;
     };
-    let mut vfs = VFS.lock();
+    vfs.ensure_ancestors(&path);
     if let Some(old) = vfs.files.remove(&path) {
         if !old.readonly {
             vfs.total_file_bytes = vfs.total_file_bytes.saturating_sub(old.data.len() as u64);
@@ -112,38 +427,99 @@ pub fn mount_file(raw_path: &str, data: &[u8], readonly: bool) {
 pub fn set_exports(paths: &[String]) {
     let mut vfs = VFS.lock();
     vfs.export_paths.clear();
+    let mut resolved = Vec::with_capacity(paths.len());
     for raw in paths {
-        if let Ok(norm) = normalize_path(raw) {
-            vfs.export_paths.push(norm);
+        if let Ok(norm) = vfs.resolve_path(AT_FDCWD, raw) {
+            resolved.push(norm);
         }
+    }
+    vfs.export_paths = resolved;
+}
+
+pub fn getcwd() -> String {
+    let vfs = VFS.lock();
+    if vfs.cwd.is_empty() {
+        String::from("/")
+    } else {
+        vfs.cwd.clone()
     }
 }
 
-fn normalize_path(raw: &str) -> Result<String, i64> {
-    if raw.is_empty() {
-        return Err(ENOENT);
-    }
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in raw.split('/') {
-        match seg {
-            "" | "." => continue,
-            ".." => return Err(EACCES),
-            other => parts.push(other),
+pub fn chdir(raw_path: &str) -> i64 {
+    let mut vfs = VFS.lock();
+    let path = match vfs.resolve_path(AT_FDCWD, raw_path) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if !vfs.dirs.contains(&path) {
+        if vfs.files.contains_key(&path) {
+            return ENOTDIR;
         }
+        return ENOENT;
     }
-    if parts.is_empty() {
-        return Ok(String::from("/"));
-    }
-    let mut out = String::new();
-    for part in parts {
-        out.push('/');
-        out.push_str(part);
-    }
-    Ok(out)
+    vfs.cwd = path;
+    0
 }
 
-pub fn open(raw_path: &str, flags: u64) -> i64 {
-    let path = match normalize_path(raw_path) {
+pub fn fchdir(fd: u64) -> i64 {
+    let mut vfs = VFS.lock();
+    let Some(&hid) = vfs.fds.get(&fd) else {
+        return EBADF;
+    };
+    let Some(h) = vfs.handles.get(&hid) else {
+        return EBADF;
+    };
+    match &h.kind {
+        HandleKind::Directory { path, .. } => {
+            vfs.cwd = path.clone();
+            0
+        }
+        _ => ENOTDIR,
+    }
+}
+
+pub fn mkdir_at(dirfd: i32, raw_path: &str) -> i64 {
+    let mut vfs = VFS.lock();
+    let path = match vfs.resolve_path(dirfd, raw_path) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if vfs.dirs.contains(&path) || vfs.files.contains_key(&path) {
+        return EEXIST;
+    }
+    let parent = VfsState::parent_dir(&path);
+    if !vfs.dirs.contains(parent) {
+        return ENOENT;
+    }
+    vfs.dirs.insert(path);
+    0
+}
+
+pub fn rmdir_at(dirfd: i32, raw_path: &str) -> i64 {
+    let mut vfs = VFS.lock();
+    let path = match vfs.resolve_path(dirfd, raw_path) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if path == "/" {
+        return EINVAL;
+    }
+    if !vfs.dirs.contains(&path) {
+        if vfs.files.contains_key(&path) {
+            return ENOTDIR;
+        }
+        return ENOENT;
+    }
+    if vfs.has_children(&path) {
+        return ENOTEMPTY;
+    }
+    vfs.dirs.remove(&path);
+    0
+}
+
+pub fn open_at(dirfd: i32, raw_path: &str, flags: u64) -> i64 {
+    let mut vfs = VFS.lock();
+    let path = match vfs.resolve_path(dirfd, raw_path) {
         Ok(p) => p,
         Err(e) => return e,
     };
@@ -155,11 +531,29 @@ pub fn open(raw_path: &str, flags: u64) -> i64 {
     let excl = (flags & O_EXCL) != 0;
     let trunc = (flags & O_TRUNC) != 0;
     let append = (flags & O_APPEND) != 0;
+    let want_dir = (flags & O_DIRECTORY) != 0;
 
-    let mut vfs = VFS.lock();
-    let existing = vfs.files.get(&path);
+    if vfs.dirs.contains(&path) {
+        if writable || trunc || create {
+            return EISDIR;
+        }
+        let entries = vfs.dir_children(&path);
+        let hid = vfs.alloc_handle(HandleKind::Directory {
+            path,
+            entries,
+            cursor: 0,
+        });
+        return vfs.alloc_fd(hid, 3) as i64;
+    }
 
-    if let Some(file) = existing {
+    if want_dir {
+        if vfs.files.contains_key(&path) {
+            return ENOTDIR;
+        }
+        return ENOENT;
+    }
+
+    if let Some(file) = vfs.files.get(&path) {
         if create && excl {
             return EEXIST;
         }
@@ -177,6 +571,10 @@ pub fn open(raw_path: &str, flags: u64) -> i64 {
         if !create {
             return ENOENT;
         }
+        let parent = VfsState::parent_dir(&path);
+        if !vfs.dirs.contains(parent) {
+            return ENOENT;
+        }
         vfs.files.insert(
             path.clone(),
             VfsFile {
@@ -186,59 +584,327 @@ pub fn open(raw_path: &str, flags: u64) -> i64 {
         );
     }
 
-    let fd = vfs.next_fd;
-    vfs.next_fd += 1;
-    vfs.fds.insert(
-        fd,
-        OpenFile {
-            path,
-            offset: 0,
-            readable,
-            writable,
-            append,
-        },
-    );
-    fd as i64
+    let hid = vfs.alloc_handle(HandleKind::RegularFile {
+        path,
+        offset: 0,
+        readable,
+        writable,
+        append,
+    });
+    vfs.alloc_fd(hid, 3) as i64
 }
 
 pub fn close(fd: u64) -> i64 {
-    if fd <= 2 {
-        return 0;
+    VFS.lock().close_fd_inner(fd)
+}
+
+pub fn dup(oldfd: u64) -> i64 {
+    dup_min(oldfd, 0)
+}
+
+pub fn dup_min(oldfd: u64, min_fd: u64) -> i64 {
+    let mut vfs = VFS.lock();
+    let Some(&hid) = vfs.fds.get(&oldfd) else {
+        return EBADF;
+    };
+    if let Some(h) = vfs.handles.get_mut(&hid) {
+        h.refcount += 1;
+        if let HandleKind::PipeRead { pipe_id } = h.kind {
+            if let Some(p) = vfs.pipes.get_mut(&pipe_id) {
+                p.readers += 1;
+            }
+        } else if let HandleKind::PipeWrite { pipe_id } = h.kind {
+            if let Some(p) = vfs.pipes.get_mut(&pipe_id) {
+                p.writers += 1;
+            }
+        }
+    }
+    vfs.alloc_fd(hid, min_fd) as i64
+}
+
+pub fn dup2(oldfd: u64, newfd: u64, reject_equal: bool) -> i64 {
+    if oldfd == newfd {
+        if reject_equal {
+            return EINVAL;
+        }
+        let vfs = VFS.lock();
+        return if vfs.fds.contains_key(&oldfd) {
+            newfd as i64
+        } else {
+            EBADF
+        };
     }
     let mut vfs = VFS.lock();
-    if vfs.fds.remove(&fd).is_some() {
-        0
-    } else {
-        EBADF
+    let Some(&hid) = vfs.fds.get(&oldfd) else {
+        return EBADF;
+    };
+    if vfs.fds.contains_key(&newfd) {
+        vfs.close_fd_inner(newfd);
     }
+    if let Some(h) = vfs.handles.get_mut(&hid) {
+        h.refcount += 1;
+        if let HandleKind::PipeRead { pipe_id } = h.kind {
+            if let Some(p) = vfs.pipes.get_mut(&pipe_id) {
+                p.readers += 1;
+            }
+        } else if let HandleKind::PipeWrite { pipe_id } = h.kind {
+            if let Some(p) = vfs.pipes.get_mut(&pipe_id) {
+                p.writers += 1;
+            }
+        }
+    }
+    vfs.fds.insert(newfd, hid);
+    newfd as i64
+}
+
+pub fn pipe2() -> Result<(u64, u64), i64> {
+    let mut vfs = VFS.lock();
+    let pipe_id = vfs.next_pipe_id;
+    vfs.next_pipe_id += 1;
+    vfs.pipes.insert(
+        pipe_id,
+        PipeState {
+            buf: VecDeque::new(),
+            readers: 1,
+            writers: 1,
+        },
+    );
+    let r_hid = vfs.alloc_handle(HandleKind::PipeRead { pipe_id });
+    let w_hid = vfs.alloc_handle(HandleKind::PipeWrite { pipe_id });
+    let r_fd = vfs.alloc_fd(r_hid, 3);
+    let w_fd = vfs.alloc_fd(w_hid, 3);
+    Ok((r_fd, w_fd))
+}
+
+pub fn eventfd2(initval: u64, flags: u64) -> i64 {
+    const EFD_NONBLOCK: u64 = 0o4000;
+    let mut vfs = VFS.lock();
+    let hid = vfs.alloc_handle(HandleKind::EventFd {
+        counter: initval,
+        nonblock: (flags & EFD_NONBLOCK) != 0,
+    });
+    vfs.alloc_fd(hid, 3) as i64
 }
 
 pub fn read(fd: u64, dst: &mut [u8]) -> i64 {
-    if fd == 0 {
-        let mut vfs = VFS.lock();
-        if vfs.stdin_offset >= vfs.stdin_buf.len() {
-            return 0;
-        }
-        let avail = vfs.stdin_buf.len() - vfs.stdin_offset;
-        let count = avail.min(dst.len());
-        let start = vfs.stdin_offset;
-        dst[..count].copy_from_slice(&vfs.stdin_buf[start..start + count]);
-        vfs.stdin_offset += count;
-        return count as i64;
-    }
-    if fd <= 2 {
-        return EBADF;
-    }
     let mut vfs = VFS.lock();
-    let Some(open_file) = vfs.fds.get(&fd) else {
+    let Some(&hid) = vfs.fds.get(&fd) else {
         return EBADF;
     };
-    if !open_file.readable {
+
+    enum ReadAction {
+        Stdin,
+        File(String, usize, bool),
+        Pipe(u64),
+        EventFd(u64, bool),
+        IsDir,
+        Invalid,
+    }
+
+    let action = match vfs.handles.get(&hid).map(|h| &h.kind) {
+        Some(HandleKind::Stdin) => ReadAction::Stdin,
+        Some(HandleKind::RegularFile {
+            path,
+            offset,
+            readable,
+            ..
+        }) => ReadAction::File(path.clone(), *offset, *readable),
+        Some(HandleKind::PipeRead { pipe_id }) => ReadAction::Pipe(*pipe_id),
+        Some(HandleKind::EventFd { counter, nonblock }) => ReadAction::EventFd(*counter, *nonblock),
+        Some(HandleKind::Directory { .. }) => ReadAction::IsDir,
+        _ => ReadAction::Invalid,
+    };
+
+    match action {
+        ReadAction::Stdin => {
+            if vfs.stdin_offset >= vfs.stdin_buf.len() {
+                return 0;
+            }
+            let avail = vfs.stdin_buf.len() - vfs.stdin_offset;
+            let count = avail.min(dst.len());
+            let start = vfs.stdin_offset;
+            dst[..count].copy_from_slice(&vfs.stdin_buf[start..start + count]);
+            vfs.stdin_offset += count;
+            count as i64
+        }
+        ReadAction::File(path, offset, readable) => {
+            if !readable {
+                return EBADF;
+            }
+            let Some(file) = vfs.files.get(&path) else {
+                return ENOENT;
+            };
+            if offset >= file.data.len() {
+                return 0;
+            }
+            let avail = file.data.len() - offset;
+            let count = avail.min(dst.len());
+            dst[..count].copy_from_slice(&file.data[offset..offset + count]);
+            if let Some(h) = vfs.handles.get_mut(&hid) {
+                if let HandleKind::RegularFile { offset: ref mut off, .. } = h.kind {
+                    *off = offset + count;
+                }
+            }
+            count as i64
+        }
+        ReadAction::Pipe(pipe_id) => {
+            let Some(pipe) = vfs.pipes.get_mut(&pipe_id) else {
+                return EBADF;
+            };
+            if pipe.buf.is_empty() {
+                return if pipe.writers == 0 { 0 } else { EAGAIN };
+            }
+            let count = pipe.buf.len().min(dst.len());
+            for byte in dst[..count].iter_mut() {
+                *byte = pipe.buf.pop_front().unwrap();
+            }
+            vfs.total_file_bytes = vfs.total_file_bytes.saturating_sub(count as u64);
+            count as i64
+        }
+        ReadAction::EventFd(counter, nonblock) => {
+            if dst.len() < 8 {
+                return EINVAL;
+            }
+            if counter == 0 {
+                return if nonblock { EAGAIN } else { EAGAIN };
+            }
+            dst[..8].copy_from_slice(&counter.to_le_bytes());
+            if let Some(h) = vfs.handles.get_mut(&hid) {
+                if let HandleKind::EventFd {
+                    counter: ref mut c, ..
+                } = h.kind
+                {
+                    *c = 0;
+                }
+            }
+            8
+        }
+        ReadAction::IsDir => EISDIR,
+        ReadAction::Invalid => EBADF,
+    }
+}
+
+pub fn write(fd: u64, src: &[u8]) -> i64 {
+    let mut vfs = VFS.lock();
+    let Some(&hid) = vfs.fds.get(&fd) else {
+        return EBADF;
+    };
+
+    enum WriteAction {
+        Serial,
+        File(String, usize, bool, bool),
+        Pipe(u64),
+        EventFd,
+        Invalid,
+    }
+
+    let action = match vfs.handles.get(&hid).map(|h| &h.kind) {
+        Some(HandleKind::Stdout | HandleKind::Stderr) => WriteAction::Serial,
+        Some(HandleKind::RegularFile {
+            path,
+            offset,
+            writable,
+            append,
+            ..
+        }) => WriteAction::File(path.clone(), *offset, *writable, *append),
+        Some(HandleKind::PipeWrite { pipe_id }) => WriteAction::Pipe(*pipe_id),
+        Some(HandleKind::EventFd { .. }) => WriteAction::EventFd,
+        _ => WriteAction::Invalid,
+    };
+
+    match action {
+        WriteAction::Serial => {
+            drop(vfs);
+            crate::serial::write_bytes(src);
+            src.len() as i64
+        }
+        WriteAction::File(path, mut offset, writable, append) => {
+            if !writable {
+                return EBADF;
+            }
+            let Some(existing) = vfs.files.get(&path) else {
+                return ENOENT;
+            };
+            if existing.readonly {
+                return EROFS;
+            }
+            let current_len = existing.data.len();
+            if append {
+                offset = current_len;
+            }
+            let Some(new_end) = offset.checked_add(src.len()) else {
+                return EINVAL;
+            };
+            let growth = new_end.saturating_sub(current_len) as u64;
+            vfs.check_ram_growth(growth);
+
+            let Some(file_mut) = vfs.files.get_mut(&path) else {
+                return ENOENT;
+            };
+            if new_end > file_mut.data.len() {
+                file_mut.data.resize(new_end, 0);
+            }
+            file_mut.data[offset..new_end].copy_from_slice(src);
+            vfs.total_file_bytes = vfs.total_file_bytes.saturating_add(growth);
+            if let Some(h) = vfs.handles.get_mut(&hid) {
+                if let HandleKind::RegularFile { offset: ref mut off, .. } = h.kind {
+                    *off = new_end;
+                }
+            }
+            src.len() as i64
+        }
+        WriteAction::Pipe(pipe_id) => {
+            let readers = vfs.pipes.get(&pipe_id).map(|p| p.readers).unwrap_or(0);
+            if readers == 0 {
+                return EPIPE;
+            }
+            vfs.check_ram_growth(src.len() as u64);
+            let Some(pipe) = vfs.pipes.get_mut(&pipe_id) else {
+                return EBADF;
+            };
+            pipe.buf.extend(src);
+            vfs.total_file_bytes = vfs.total_file_bytes.saturating_add(src.len() as u64);
+            src.len() as i64
+        }
+        WriteAction::EventFd => {
+            if src.len() < 8 {
+                return EINVAL;
+            }
+            let val = u64::from_le_bytes([
+                src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
+            ]);
+            if val == u64::MAX {
+                return EINVAL;
+            }
+            if let Some(h) = vfs.handles.get_mut(&hid) {
+                if let HandleKind::EventFd {
+                    counter: ref mut c, ..
+                } = h.kind
+                {
+                    *c = c.saturating_add(val);
+                }
+            }
+            8
+        }
+        WriteAction::Invalid => EBADF,
+    }
+}
+
+pub fn pread(fd: u64, offset: usize, dst: &mut [u8]) -> i64 {
+    let vfs = VFS.lock();
+    let Some(&hid) = vfs.fds.get(&fd) else {
+        return EBADF;
+    };
+    let Some(h) = vfs.handles.get(&hid) else {
+        return EBADF;
+    };
+    let HandleKind::RegularFile { path, readable, .. } = &h.kind else {
+        return ESPIPE;
+    };
+    if !*readable {
         return EBADF;
     }
-    let path = open_file.path.clone();
-    let offset = open_file.offset;
-    let Some(file) = vfs.files.get(&path) else {
+    let Some(file) = vfs.files.get(path) else {
         return ENOENT;
     };
     if offset >= file.data.len() {
@@ -247,32 +913,21 @@ pub fn read(fd: u64, dst: &mut [u8]) -> i64 {
     let avail = file.data.len() - offset;
     let count = avail.min(dst.len());
     dst[..count].copy_from_slice(&file.data[offset..offset + count]);
-    if let Some(open_file_mut) = vfs.fds.get_mut(&fd) {
-        open_file_mut.offset = offset + count;
-    }
     count as i64
 }
 
-pub fn write(fd: u64, src: &[u8]) -> i64 {
-    if fd == 1 || fd == 2 {
-        crate::serial::write_bytes(src);
-        return src.len() as i64;
-    }
-    if fd == 0 {
-        return EBADF;
-    }
-
+pub fn pwrite(fd: u64, offset: usize, src: &[u8]) -> i64 {
     let mut vfs = VFS.lock();
-    let Some(open_file) = vfs.fds.get(&fd) else {
+    let Some(&hid) = vfs.fds.get(&fd) else {
         return EBADF;
     };
-    if !open_file.writable {
+    let (path, writable) = match vfs.handles.get(&hid).map(|h| &h.kind) {
+        Some(HandleKind::RegularFile { path, writable, .. }) => (path.clone(), *writable),
+        _ => return ESPIPE,
+    };
+    if !writable {
         return EBADF;
     }
-    let path = open_file.path.clone();
-    let mut offset = open_file.offset;
-    let append = open_file.append;
-
     let Some(existing) = vfs.files.get(&path) else {
         return ENOENT;
     };
@@ -280,23 +935,11 @@ pub fn write(fd: u64, src: &[u8]) -> i64 {
         return EROFS;
     }
     let current_len = existing.data.len();
-
-    if append {
-        offset = current_len;
-    }
     let Some(new_end) = offset.checked_add(src.len()) else {
         return EINVAL;
     };
     let growth = new_end.saturating_sub(current_len) as u64;
-    let new_total = vfs.total_file_bytes.saturating_add(growth);
-    if new_total > vfs.ram_limit_bytes {
-        serial_println!(
-            "[ranel] SANDBOX KILLED: Out of Memory (tmpfs limit {} KiB exceeded)",
-            vfs.ram_limit_bytes / 1024
-        );
-        drop(vfs);
-        exit_qemu(QemuExitCode::OutOfMemory);
-    }
+    vfs.check_ram_growth(growth);
 
     let Some(file_mut) = vfs.files.get_mut(&path) else {
         return ENOENT;
@@ -305,51 +948,104 @@ pub fn write(fd: u64, src: &[u8]) -> i64 {
         file_mut.data.resize(new_end, 0);
     }
     file_mut.data[offset..new_end].copy_from_slice(src);
-    vfs.total_file_bytes = new_total;
-
-    if let Some(open_file_mut) = vfs.fds.get_mut(&fd) {
-        open_file_mut.offset = new_end;
-    }
+    vfs.total_file_bytes = vfs.total_file_bytes.saturating_add(growth);
     src.len() as i64
 }
 
-pub fn lseek(fd: u64, offset: i64, whence: u64) -> i64 {
-    if fd <= 2 {
-        return -29; // ESPIPE
+pub fn read_file_region(fd: u64, offset: usize, len: usize) -> Result<Vec<u8>, i64> {
+    let vfs = VFS.lock();
+    let hid = *vfs.fds.get(&fd).ok_or(EBADF)?;
+    let h = vfs.handles.get(&hid).ok_or(EBADF)?;
+    let HandleKind::RegularFile { path, readable, .. } = &h.kind else {
+        return Err(EBADF);
+    };
+    if !*readable {
+        return Err(EACCES);
     }
+    let file = vfs.files.get(path).ok_or(ENOENT)?;
+    if offset >= file.data.len() || len == 0 {
+        return Ok(Vec::new());
+    }
+    let end = offset.saturating_add(len).min(file.data.len());
+    Ok(file.data[offset..end].to_vec())
+}
+
+pub fn ftruncate(fd: u64, new_len: u64) -> i64 {
     let mut vfs = VFS.lock();
-    let Some(open_file) = vfs.fds.get(&fd) else {
+    let Some(&hid) = vfs.fds.get(&fd) else {
         return EBADF;
     };
-    let path = open_file.path.clone();
-    let cur = open_file.offset as i64;
-    let file_len = vfs.files.get(&path).map(|f| f.data.len() as i64).unwrap_or(0);
+    let (path, writable) = match vfs.handles.get(&hid).map(|h| &h.kind) {
+        Some(HandleKind::RegularFile { path, writable, .. }) => (path.clone(), *writable),
+        _ => return EINVAL,
+    };
+    if !writable {
+        return EINVAL;
+    }
+    let Some(existing) = vfs.files.get(&path) else {
+        return ENOENT;
+    };
+    if existing.readonly {
+        return EROFS;
+    }
+    let cur_len = existing.data.len() as u64;
+    if new_len > cur_len {
+        vfs.check_ram_growth(new_len - cur_len);
+    }
+    let Some(file_mut) = vfs.files.get_mut(&path) else {
+        return ENOENT;
+    };
+    file_mut.data.resize(new_len as usize, 0);
+    if new_len >= cur_len {
+        vfs.total_file_bytes = vfs.total_file_bytes.saturating_add(new_len - cur_len);
+    } else {
+        vfs.total_file_bytes = vfs.total_file_bytes.saturating_sub(cur_len - new_len);
+    }
+    0
+}
 
+pub fn lseek(fd: u64, offset: i64, whence: u64) -> i64 {
+    let mut vfs = VFS.lock();
+    let Some(&hid) = vfs.fds.get(&fd) else {
+        return EBADF;
+    };
+    let (path, cur) = match vfs.handles.get(&hid).map(|h| &h.kind) {
+        Some(HandleKind::RegularFile { path, offset, .. }) => (path.clone(), *offset as i64),
+        _ => return ESPIPE,
+    };
+    let file_len = vfs.files.get(&path).map(|f| f.data.len() as i64).unwrap_or(0);
     let target = match whence {
         SEEK_SET => Some(offset),
         SEEK_CUR => cur.checked_add(offset),
         SEEK_END => file_len.checked_add(offset),
         _ => return EINVAL,
     };
-
     let Some(new_pos) = target else {
         return EINVAL;
     };
     if new_pos < 0 {
         return EINVAL;
     }
-    if let Some(open_file_mut) = vfs.fds.get_mut(&fd) {
-        open_file_mut.offset = new_pos as usize;
+    if let Some(h) = vfs.handles.get_mut(&hid) {
+        if let HandleKind::RegularFile { offset: ref mut off, .. } = h.kind {
+            *off = new_pos as usize;
+        }
     }
     new_pos
 }
 
-pub fn unlink(raw_path: &str) -> i64 {
-    let path = match normalize_path(raw_path) {
+pub fn unlink_at(dirfd: i32, raw_path: &str, flags: u64) -> i64 {
+    if (flags & AT_REMOVEDIR) != 0 {
+        return rmdir_at(dirfd, raw_path);
+    }
+    let mut vfs = VFS.lock();
+    let path = match vfs.resolve_path(dirfd, raw_path) {
         Ok(p) => p,
         Err(e) => return e,
     };
-    let mut vfs = VFS.lock();
+    if vfs.dirs.contains(&path) {
+        return EISDIR;
+    }
     if let Some(existing) = vfs.files.get(&path) {
         if existing.readonly {
             return EROFS;
@@ -358,37 +1054,233 @@ pub fn unlink(raw_path: &str) -> i64 {
         return ENOENT;
     }
     if let Some(removed) = vfs.files.remove(&path) {
-        vfs.total_file_bytes = vfs.total_file_bytes.saturating_sub(removed.data.len() as u64);
+        if !removed.readonly {
+            vfs.total_file_bytes = vfs.total_file_bytes.saturating_sub(removed.data.len() as u64);
+        }
     }
     0
 }
 
-pub fn stat_fd(fd: u64) -> Result<(u32, u64), i64> {
-    if fd <= 2 {
-        return Ok((0o020666, 0));
+pub fn rename_at(old_dirfd: i32, old_raw: &str, new_dirfd: i32, new_raw: &str) -> i64 {
+    let mut vfs = VFS.lock();
+    let old_path = match vfs.resolve_path(old_dirfd, old_raw) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let new_path = match vfs.resolve_path(new_dirfd, new_raw) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if old_path == new_path {
+        return 0;
     }
-    let vfs = VFS.lock();
-    let open_file = vfs.fds.get(&fd).ok_or(EBADF)?;
-    let file = vfs.files.get(&open_file.path).ok_or(ENOENT)?;
-    let mode = if file.readonly { 0o100444 } else { 0o100644 };
-    Ok((mode, file.data.len() as u64))
+    let new_parent = VfsState::parent_dir(&new_path);
+    if !vfs.dirs.contains(new_parent) {
+        return ENOENT;
+    }
+
+    if let Some(old_file) = vfs.files.get(&old_path) {
+        if old_file.readonly {
+            return EROFS;
+        }
+        if let Some(dst_file) = vfs.files.get(&new_path) {
+            if dst_file.readonly {
+                return EROFS;
+            }
+        }
+        let moved = vfs.files.remove(&old_path).unwrap();
+        if let Some(replaced) = vfs.files.insert(new_path, moved) {
+            if !replaced.readonly {
+                vfs.total_file_bytes = vfs.total_file_bytes.saturating_sub(replaced.data.len() as u64);
+            }
+        }
+        return 0;
+    }
+
+    if vfs.dirs.contains(&old_path) {
+        if vfs.files.contains_key(&new_path) {
+            return ENOTDIR;
+        }
+        let old_prefix = format!("{}/", old_path);
+        let child_dirs: Vec<String> = vfs
+            .dirs
+            .iter()
+            .filter(|d| *d == &old_path || d.starts_with(&old_prefix))
+            .cloned()
+            .collect();
+        for d in child_dirs {
+            vfs.dirs.remove(&d);
+            let suffix = &d[old_path.len()..];
+            vfs.dirs.insert(format!("{}{}", new_path, suffix));
+        }
+        let child_files: Vec<String> = vfs
+            .files
+            .keys()
+            .filter(|f| f.starts_with(&old_prefix))
+            .cloned()
+            .collect();
+        for f in child_files {
+            if let Some(v) = vfs.files.remove(&f) {
+                let suffix = &f[old_path.len()..];
+                vfs.files.insert(format!("{}{}", new_path, suffix), v);
+            }
+        }
+        return 0;
+    }
+
+    ENOENT
 }
 
-pub fn stat_path(raw_path: &str) -> Result<(u32, u64), i64> {
-    let path = normalize_path(raw_path)?;
-    if path == "/" || path == "/tmp" {
+pub fn getdents64(fd: u64, dst: &mut [u8]) -> i64 {
+    let mut vfs = VFS.lock();
+    let Some(&hid) = vfs.fds.get(&fd) else {
+        return EBADF;
+    };
+    let Some(h) = vfs.handles.get_mut(&hid) else {
+        return EBADF;
+    };
+    let HandleKind::Directory { entries, cursor, .. } = &mut h.kind else {
+        return ENOTDIR;
+    };
+
+    let mut written = 0usize;
+    while *cursor < entries.len() {
+        let (name, is_dir) = &entries[*cursor];
+        let name_bytes = name.as_bytes();
+        let raw_len = 19 + name_bytes.len() + 1;
+        let reclen = (raw_len + 7) & !7;
+        if written + reclen > dst.len() {
+            if written == 0 {
+                return EINVAL;
+            }
+            break;
+        }
+
+        let rec = &mut dst[written..written + reclen];
+        rec.fill(0);
+        let d_ino: u64 = (*cursor as u64) + 1;
+        let d_off: i64 = (*cursor as i64) + 1;
+        let d_type: u8 = if *is_dir { 4 } else { 8 };
+
+        rec[0..8].copy_from_slice(&d_ino.to_le_bytes());
+        rec[8..16].copy_from_slice(&d_off.to_le_bytes());
+        rec[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
+        rec[18] = d_type;
+        rec[19..19 + name_bytes.len()].copy_from_slice(name_bytes);
+        rec[19 + name_bytes.len()] = 0;
+
+        written += reclen;
+        *cursor += 1;
+    }
+    written as i64
+}
+
+pub fn stat_fd(fd: u64) -> Result<(u32, u64), i64> {
+    let vfs = VFS.lock();
+    let hid = *vfs.fds.get(&fd).ok_or(EBADF)?;
+    let h = vfs.handles.get(&hid).ok_or(EBADF)?;
+    match &h.kind {
+        HandleKind::Stdin | HandleKind::Stdout | HandleKind::Stderr => Ok((0o020666, 0)),
+        HandleKind::Directory { .. } => Ok((0o040755, 0)),
+        HandleKind::PipeRead { .. } | HandleKind::PipeWrite { .. } => Ok((0o010600, 0)),
+        HandleKind::EventFd { .. } | HandleKind::Epoll { .. } => Ok((0o100600, 0)),
+        HandleKind::RegularFile { path, .. } => {
+            let file = vfs.files.get(path).ok_or(ENOENT)?;
+            let mode = if file.readonly { 0o100444 } else { 0o100644 };
+            Ok((mode, file.data.len() as u64))
+        }
+    }
+}
+
+pub fn stat_path_at(dirfd: i32, raw_path: &str) -> Result<(u32, u64), i64> {
+    let vfs = VFS.lock();
+    let path = vfs.resolve_path(dirfd, raw_path)?;
+    if vfs.dirs.contains(&path) {
         return Ok((0o040755, 0));
     }
-    let vfs = VFS.lock();
     if let Some(file) = vfs.files.get(&path) {
         let mode = if file.readonly { 0o100444 } else { 0o100644 };
         return Ok((mode, file.data.len() as u64));
     }
-    let dir_prefix = format!("{}/", path);
-    if vfs.files.keys().any(|k| k.starts_with(&dir_prefix)) {
-        return Ok((0o040755, 0));
-    }
     Err(ENOENT)
+}
+
+pub fn fd_readiness(fd: u64) -> Option<u32> {
+    VFS.lock().readiness_for_fd(fd)
+}
+
+pub fn epoll_create1() -> i64 {
+    let mut vfs = VFS.lock();
+    let hid = vfs.alloc_handle(HandleKind::Epoll {
+        interests: BTreeMap::new(),
+    });
+    vfs.alloc_fd(hid, 3) as i64
+}
+
+pub fn epoll_ctl(epfd: u64, op: u64, target_fd: u64, events: u32, data: u64) -> i64 {
+    if epfd == target_fd {
+        return EINVAL;
+    }
+    let mut vfs = VFS.lock();
+    if !vfs.fds.contains_key(&target_fd) {
+        return EBADF;
+    }
+    let Some(&hid) = vfs.fds.get(&epfd) else {
+        return EBADF;
+    };
+    let Some(h) = vfs.handles.get_mut(&hid) else {
+        return EBADF;
+    };
+    let HandleKind::Epoll { interests } = &mut h.kind else {
+        return EINVAL;
+    };
+
+    match op {
+        EPOLL_CTL_ADD => {
+            if interests.contains_key(&target_fd) {
+                return EEXIST;
+            }
+            interests.insert(target_fd, (events, data));
+            0
+        }
+        EPOLL_CTL_MOD => {
+            if !interests.contains_key(&target_fd) {
+                return ENOENT;
+            }
+            interests.insert(target_fd, (events, data));
+            0
+        }
+        EPOLL_CTL_DEL => {
+            if interests.remove(&target_fd).is_none() {
+                return ENOENT;
+            }
+            0
+        }
+        _ => EINVAL,
+    }
+}
+
+pub fn epoll_wait(epfd: u64, max_events: usize) -> Result<Vec<(u32, u64)>, i64> {
+    let vfs = VFS.lock();
+    let hid = *vfs.fds.get(&epfd).ok_or(EBADF)?;
+    let h = vfs.handles.get(&hid).ok_or(EBADF)?;
+    let HandleKind::Epoll { interests } = &h.kind else {
+        return Err(EINVAL);
+    };
+
+    let mut ready = Vec::new();
+    for (&fd, &(mask, data)) in interests {
+        if ready.len() >= max_events {
+            break;
+        }
+        if let Some(revents) = vfs.readiness_for_fd(fd) {
+            let matched = revents & (mask | POLLERR | POLLHUP);
+            if matched != 0 {
+                ready.push((matched, data));
+            }
+        }
+    }
+    Ok(ready)
 }
 
 pub fn emit_exports() {
