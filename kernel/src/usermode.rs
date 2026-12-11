@@ -165,6 +165,39 @@ pub fn prepare_user_stack(
     Ok(user_rsp)
 }
 
+pub fn prepare_windows_stack(
+    mapper: &mut OffsetPageTable<'static>,
+    frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+    phys_mem_offset: VirtAddr,
+) -> Result<u64, &'static str> {
+    let stack_bottom = USER_STACK_TOP - USER_STACK_SIZE;
+    let start_page = Page::<Size4KiB>::containing_address(VirtAddr::new(stack_bottom));
+    let end_page = Page::<Size4KiB>::containing_address(VirtAddr::new(USER_STACK_TOP - 1));
+
+    let leaf_flags = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::USER_ACCESSIBLE
+        | PageTableFlags::NO_EXECUTE;
+    let parent_flags =
+        PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
+
+    for page in Page::range_inclusive(start_page, end_page) {
+        let frame = frame_allocator
+            .allocate_frame()
+            .ok_or("out of physical frames for Windows user stack")?;
+        let frame_virt = phys_mem_offset + frame.start_address().as_u64();
+        unsafe {
+            core::ptr::write_bytes(frame_virt.as_mut_ptr::<u8>(), 0, 4096);
+            mapper
+                .map_to_with_table_flags(page, frame, leaf_flags, parent_flags, frame_allocator)
+                .map_err(|_| "failed to map Windows user stack page")?
+                .flush();
+        }
+    }
+
+    Ok(USER_STACK_TOP - 0x28)
+}
+
 pub unsafe fn enter_usermode(entry_point: u64, user_stack_top: u64) -> ! {
     let (user_code, user_data) = crate::gdt::user_selectors();
     let user_rflags: u64 = 0x202;
