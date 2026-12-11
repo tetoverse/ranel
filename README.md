@@ -33,7 +33,8 @@ It builds and runs natively on Windows (without WSL) as well as Linux.
 
 ## Current Capabilities
 
-- **Hardware Ring 3 Isolation & Kernel Hardening:** Enables `CR4.SMEP` and `CR4.SMAP` (`-cpu max` in QEMU), routes all Ring 0 <-> Ring 3 memory transfers through SMAP-safe fault-tolerant `usercopy` (`-EFAULT` on unmapped pointers), detects stack-guard overflows, and supports `--policy default|strict|readonly`, `--no-rwx`, and `--audit-json`.
+- **Hardware Ring 3 Isolation & Kernel Hardening:** Enables `CR4.SMEP` and `CR4.SMAP`, routes all Ring 0 <-> Ring 3 memory transfers through SMAP-safe fault-tolerant `usercopy` (`-EFAULT` on unmapped pointers), detects stack-guard overflows, and supports `--policy default|strict|readonly`, `--no-rwx`, and `--audit-json`.
+- **Hardware Acceleration, SMP & Pre-Warmed Snapshots:** Auto-probes `-accel whpx` / `kvm` / `hvf` (clean TCG fallback), uses a 1000 Hz x2APIC timer + calibrated TSC clock, brings up multi-core APs via ACPI MADT + INIT-SIPI-SIPI (`--cpus N`), injects `RNL2` payloads via QEMU `fw_cfg` DMA over a cached `--release` base image, and supports `ranel snapshot` / `--snapshot` for ~500 ms end-to-end restores.
 - **Dual Binary Format Support (Linux ELF64 & Windows PE32+):** Auto-detects `\x7fELF` and `MZ` binaries. Loads static Linux ELF64 (`ET_EXEC` and PIE `ET_DYN`) as well as standalone 64-bit Windows console `.exe` (PE32+) binaries with `.reloc` base relocations, TEB/PEB (`IA32_GS_BASE`), and an in-memory `kernel32.dll` Ring 3 trampoline shim.
 - **Real Rust `std` Guests (`musl`):** Statically linked `x86_64-unknown-linux-musl` binaries compiled directly on Windows via bundled `rust-lld` run inside `ranel` with heap allocation, thread-local storage (`ARCH_SET_FS`), and filesystem I/O.
 - **Hard Resource Limits:**
@@ -87,6 +88,7 @@ Usage:
 	ranel std-demo [options] [-- <guest-args>...]
 	ranel win-demo [options] [-- <guest-args>...]
 	ranel wasm-demo [options] [-- <guest-args>...]
+	ranel snapshot [options]
 	ranel run <path-to-elf-or-exe> [options] [-- <guest-args>...]
 
 Options:
@@ -100,6 +102,9 @@ Options:
 	--policy <mode>           Syscall policy: default, strict, readonly
 	--no-rwx                  Reject simultaneous PROT_WRITE | PROT_EXEC
 	--audit-json <file|->     Emit structured JSON execution audit
+	--accel <mode>            Accelerator: auto, whpx, kvm, hvf, tcg (default: auto)
+	--cpus <n>                Number of virtual CPUs (1..64; default: 1)
+	--snapshot                Restore from pre-warmed snapshot (ranel snapshot)
 	-v, --verbose             Show bootloader and kernel diagnostic logs
 	-h, --help                Show this help message
 ```
@@ -177,9 +182,8 @@ Unsupported syscalls are logged in `--verbose` mode and return `-ENOSYS` (`-38`)
 
 See [ROADMAP.md](./ROADMAP.md) for the full 18-phase engineering plan:
 
-- **Completed (Phases 0–8):** Bare-metal boot, Ring 3 ELF64 & PE32+ `.exe` loaders, `tmpfs` & host mounts, extended Linux ABI (`epoll`, signals, static BusyBox, embedded `wasmi`), hardware `SMEP`/`SMAP`, fault-safe `usercopy`, stack guard pages, `--policy`, `--no-rwx`, and `--audit-json`.
-- **Upcoming Flagship Milestones (Phases 9–17):**
-  - `WHPX`/`KVM`/`HVF` hardware acceleration, x2APIC timer, SMP, and sub-10ms VM snapshots.
+- **Completed (Phases 0–9):** Bare-metal boot, Ring 3 ELF64 & PE32+ `.exe` loaders, `tmpfs` & host mounts, extended Linux ABI (`epoll`, signals, static BusyBox, embedded `wasmi`), hardware `SMEP`/`SMAP`, fault-safe `usercopy`, stack guard pages, `--policy`, `--no-rwx`, `--audit-json`, `WHPX`/`KVM`/`HVF` auto-probe, `fw_cfg` DMA fast boot, 1000 Hz x2APIC timer, SMP (`--cpus N`), and pre-warmed snapshots (`ranel snapshot` / `--snapshot`).
+- **Upcoming Flagship Milestones (Phases 10–17):**
   - Real-world `.exe` behavioral inspection (`ranel inspect`) with full CRT/`*W` APIs, dynamic fallback stubs, and in-memory Registry, network C2, and process-spawn honeypot traps.
   - Native `--gui` window & headless `--screenshot` capture, Win32 `user32`/`gdi32` GUI, real DLL loader, and 32-bit `WoW64`.
   - Preemptive multi-process scheduler (`fork`/`clone`/`futex`, static Go), dynamic ELF/Alpine/Arch rootfs, VirtIO-GPU 2D/3D + Wayland/X11, time-travel forensics, and a Host Desktop Control Center + SDKs.
