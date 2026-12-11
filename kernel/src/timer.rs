@@ -1,7 +1,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 use x86_64::instructions::port::Port;
 
-use crate::qemu::{exit_qemu, QemuExitCode};
+use crate::qemu::QemuExitCode;
 use crate::serial_println;
 
 pub const PIC_1_OFFSET: u8 = 32;
@@ -96,6 +96,6 @@ pub fn on_tick() {
             "[ranel] SANDBOX KILLED: Timeout exceeded ({} ms)",
             TIMEOUT_MS.load(Ordering::Relaxed)
         );
-        exit_qemu(QemuExitCode::Timeout);
+        crate::audit::emit_and_exit("timeout", 124, None, QemuExitCode::Timeout);
     }
 }
