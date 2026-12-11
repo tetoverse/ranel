@@ -1,7 +1,7 @@
 use spin::Lazy;
 use x86_64::registers::control::Cr2;
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
-use x86_64::PrivilegeLevel;
+use x86_64::{PrivilegeLevel, VirtAddr};
 
 use crate::gdt;
 use crate::qemu::{exit_qemu, QemuExitCode};
@@ -53,18 +53,53 @@ extern "x86-interrupt" fn double_fault_handler(
 }
 
 extern "x86-interrupt" fn page_fault_handler(
-    stack_frame: InterruptStackFrame,
+    mut stack_frame: InterruptStackFrame,
     error_code: PageFaultErrorCode,
 ) {
     let fault_addr = Cr2::read_raw();
+    if stack_frame.code_segment.rpl() == PrivilegeLevel::Ring0 {
+        if let Some(resume_rip) =
+            crate::usercopy::fixup_rip(stack_frame.instruction_pointer.as_u64())
+        {
+            unsafe {
+                stack_frame
+                    .as_mut()
+                    .update(|f| f.instruction_pointer = VirtAddr::new(resume_rip));
+            }
+            return;
+        }
+    }
+
     if stack_frame.code_segment.rpl() == PrivilegeLevel::Ring3 {
+        let rip = stack_frame.instruction_pointer.as_u64();
+        let guard_end = crate::usermode::USER_STACK_TOP - crate::usermode::USER_STACK_SIZE;
+        let guard_start = guard_end - 4096;
+        if (guard_start..guard_end).contains(&fault_addr) {
+            serial_println!(
+                "[ranel] SANDBOX KILLED: Stack Overflow (hit user stack guard page at {:#x}, rip={:#x})",
+                fault_addr,
+                rip
+            );
+            crate::audit::emit_and_exit(
+                "stack_overflow",
+                139,
+                Some(("stack_overflow", rip, fault_addr)),
+                QemuExitCode::SecurityFault,
+            );
+        }
+
         serial_println!(
             "[ranel] SANDBOX KILLED: Page Fault in Ring 3 at rip={:#x} addr={:#x} ({:?})",
-            stack_frame.instruction_pointer.as_u64(),
+            rip,
             fault_addr,
             error_code
         );
-        exit_qemu(QemuExitCode::SecurityFault);
+        crate::audit::emit_and_exit(
+            "security_fault",
+            139,
+            Some(("page_fault", rip, fault_addr)),
+            QemuExitCode::SecurityFault,
+        );
     }
 
     serial_println!("[ranel] KERNEL EXCEPTION: PAGE FAULT");
@@ -79,12 +114,18 @@ extern "x86-interrupt" fn general_protection_fault_handler(
     error_code: u64,
 ) {
     if stack_frame.code_segment.rpl() == PrivilegeLevel::Ring3 {
+        let rip = stack_frame.instruction_pointer.as_u64();
         serial_println!(
             "[ranel] SANDBOX KILLED: General Protection Fault in Ring 3 at rip={:#x} (error_code={})",
-            stack_frame.instruction_pointer.as_u64(),
+            rip,
             error_code
         );
-        exit_qemu(QemuExitCode::SecurityFault);
+        crate::audit::emit_and_exit(
+            "security_fault",
+            139,
+            Some(("general_protection_fault", rip, error_code)),
+            QemuExitCode::SecurityFault,
+        );
     }
 
     serial_println!(
@@ -97,11 +138,17 @@ extern "x86-interrupt" fn general_protection_fault_handler(
 
 extern "x86-interrupt" fn divide_error_handler(stack_frame: InterruptStackFrame) {
     if stack_frame.code_segment.rpl() == PrivilegeLevel::Ring3 {
+        let rip = stack_frame.instruction_pointer.as_u64();
         serial_println!(
             "[ranel] SANDBOX KILLED: Divide Error in Ring 3 at rip={:#x}",
-            stack_frame.instruction_pointer.as_u64()
+            rip
         );
-        exit_qemu(QemuExitCode::SecurityFault);
+        crate::audit::emit_and_exit(
+            "security_fault",
+            139,
+            Some(("divide_error", rip, 0)),
+            QemuExitCode::SecurityFault,
+        );
     }
 
     serial_println!("[ranel] KERNEL EXCEPTION: DIVIDE ERROR\n{:#?}", stack_frame);
@@ -110,11 +157,17 @@ extern "x86-interrupt" fn divide_error_handler(stack_frame: InterruptStackFrame)
 
 extern "x86-interrupt" fn invalid_opcode_handler(stack_frame: InterruptStackFrame) {
     if stack_frame.code_segment.rpl() == PrivilegeLevel::Ring3 {
+        let rip = stack_frame.instruction_pointer.as_u64();
         serial_println!(
             "[ranel] SANDBOX KILLED: Invalid Opcode in Ring 3 at rip={:#x}",
-            stack_frame.instruction_pointer.as_u64()
+            rip
         );
-        exit_qemu(QemuExitCode::SecurityFault);
+        crate::audit::emit_and_exit(
+            "security_fault",
+            139,
+            Some(("invalid_opcode", rip, 0)),
+            QemuExitCode::SecurityFault,
+        );
     }
 
     serial_println!("[ranel] KERNEL EXCEPTION: INVALID OPCODE\n{:#?}", stack_frame);
