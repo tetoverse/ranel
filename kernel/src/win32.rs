@@ -154,7 +154,7 @@ pub fn resolve_import(dll_name: &str, func_name: &str) -> u32 {
             "TlsSetValue" => 71,
             "TlsFree" => 72,
             "FlsAlloc" => 73,
-            "FlsGetValue" => 74,
+            "FlsGetValue" | "FlsGetValue2" => 74,
             "FlsSetValue" => 75,
             "FlsFree" => 76,
             "InitializeCriticalSection"
@@ -178,7 +178,7 @@ pub fn resolve_import(dll_name: &str, func_name: &str) -> u32 {
             "MultiByteToWideChar" => 85,
             "GetACP" | "GetOEMCP" => 86,
             "GetCPInfo" => 87,
-            "IsValidCodePage" => 88,
+            "IsValidCodePage" | "AreFileApisANSI" => 88,
             "GetConsoleOutputCP" | "GetConsoleCP" => 89,
             "GetStartupInfoW" => 90,
             "GetCurrentProcess" => 91,
@@ -209,6 +209,7 @@ pub fn resolve_import(dll_name: &str, func_name: &str) -> u32 {
             "LCMapStringW" | "LCMapStringEx" => 120,
             "FindFirstFileW" | "FindNextFileW" => 121,
             "FindClose" => 122,
+            "InitializeSListHead" => 123,
             _ => WIN32_UNSUPPORTED_ID,
         }
     } else if dll.starts_with("ntdll") {
@@ -222,6 +223,7 @@ pub fn resolve_import(dll_name: &str, func_name: &str) -> u32 {
             "RtlNtStatusToDosError" => 134,
             "NtWriteFile" => 135,
             "NtReadFile" => 136,
+            "NtQueryVolumeInformationFile" => 137,
             "RtlCaptureContext" | "RtlLookupFunctionEntry" | "RtlVirtualUnwind" => 118,
             _ => WIN32_UNSUPPORTED_ID,
         }
@@ -250,15 +252,15 @@ pub fn resolve_import(dll_name: &str, func_name: &str) -> u32 {
         }
     } else if dll.starts_with("ws2_32") {
         match func_name {
-            "WSAStartup" => 170,
-            "WSACleanup" => 171,
-            "socket" => 172,
+            "WSAStartup" | "#115" => 170,
+            "WSACleanup" | "#116" => 171,
+            "socket" | "#23" => 172,
             "getaddrinfo" => 173,
-            "gethostbyname" => 174,
-            "connect" => 175,
-            "send" => 176,
-            "recv" => 177,
-            "closesocket" => 178,
+            "gethostbyname" | "#52" => 174,
+            "connect" | "#4" => 175,
+            "send" | "#19" => 176,
+            "recv" | "#16" => 177,
+            "closesocket" | "#3" => 178,
             _ => WIN32_UNSUPPORTED_ID,
         }
     } else if dll.starts_with("wininet") || dll.starts_with("winhttp") || dll.starts_with("urlmon") {
@@ -345,6 +347,7 @@ pub fn setup_runtime(
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
     phys_mem_offset: VirtAddr,
     image_base: u64,
+    tls_block_addr: u64,
     argv: &[String],
     env: &[String],
 ) -> Result<usize, &'static str> {
@@ -404,6 +407,12 @@ pub fn setup_runtime(
         teb_flags,
     )?;
     let peb_user_addr = WIN32_TEB_BASE + 0x800;
+    let effective_tls = if tls_block_addr != 0 {
+        tls_block_addr
+    } else {
+        WIN32_TEB_BASE + 0xC00
+    };
+    let tls_array_user_addr = WIN32_TEB_BASE + 0xB00;
     unsafe {
         let base = teb_virt.as_mut_ptr::<u8>();
         core::ptr::write_unaligned(base.add(0x08) as *mut u64, USER_STACK_TOP);
@@ -411,11 +420,19 @@ pub fn setup_runtime(
         core::ptr::write_unaligned(base.add(0x30) as *mut u64, WIN32_TEB_BASE);
         core::ptr::write_unaligned(base.add(0x40) as *mut u64, 1); // UniqueProcess
         core::ptr::write_unaligned(base.add(0x48) as *mut u64, 1); // UniqueThread
+        core::ptr::write_unaligned(base.add(0x58) as *mut u64, tls_array_user_addr); // ThreadLocalStoragePointer
         core::ptr::write_unaligned(base.add(0x60) as *mut u64, peb_user_addr);
+        core::ptr::write_unaligned(base.add(0xB00) as *mut u64, effective_tls); // Module 0 TLS pointer
 
         let peb = base.add(0x800);
+        let proc_params_user_addr = WIN32_TEB_BASE + 0xD00;
         core::ptr::write_unaligned(peb.add(0x10) as *mut u64, image_base);
+        core::ptr::write_unaligned(peb.add(0x20) as *mut u64, proc_params_user_addr); // ProcessParameters
         core::ptr::write_unaligned(peb.add(0x30) as *mut u64, FAKE_PROCESS_HEAP);
+        let params = base.add(0xD00);
+        core::ptr::write_unaligned(params.add(0x00) as *mut u32, 0x100); // MaximumLength
+        core::ptr::write_unaligned(params.add(0x04) as *mut u32, 0x100); // Length
+        core::ptr::write_unaligned(params.add(0x08) as *mut u32, 1);     // Flags (NORMALIZED)
 
         let mut gs_base = Msr::new(0xC000_0101);
         gs_base.write(WIN32_TEB_BASE);
@@ -1426,6 +1443,13 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
             INVALID_HANDLE_VALUE
         }
         122 => 1,
+        // InitializeSListHead
+        123 => {
+            if arg1 != 0 {
+                let _ = write_user_val(arg1, &[0u64; 2]);
+            }
+            0
+        }
         // ntdll
         130 | 131 => {
             if id == 131 && arg2 == 7 {
@@ -1452,7 +1476,83 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
         }
         133 => 0,
         134 => arg1 as i64,
-        135 | 136 => 0,
+        // NtWriteFile
+        135 => {
+            let Some(fd) = win32_handle_to_fd(arg1) else {
+                return -1073741816i32 as i64; // STATUS_INVALID_HANDLE
+            };
+            let io_status = stack_arg(frame.rsp, 0);
+            let buf_ptr = stack_arg(frame.rsp, 1);
+            let len = (stack_arg(frame.rsp, 2) as u32).min(65536) as usize;
+            let mut buf = vec![0u8; len];
+            if len > 0 && copy_from_user(&mut buf, buf_ptr).is_err() {
+                return -1073741819i32 as i64; // STATUS_ACCESS_VIOLATION
+            }
+            let n = crate::vfs::write(fd, &buf);
+            if n < 0 {
+                return -1073741823i32 as i64; // STATUS_UNSUCCESSFUL
+            }
+            if fd >= 3 {
+                let drop_info = {
+                    let mut hp = HANDLE_PATHS.lock();
+                    if let Some((path, total)) = hp.get_mut(&arg1) {
+                        *total += n as usize;
+                        Some((path.clone(), *total))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((path, total)) = drop_info {
+                    crate::inspect::record_file_drop(&path, total);
+                }
+            }
+            if io_status != 0 {
+                let iosb = [0u64, n as u64];
+                let _ = write_user_val(io_status, &iosb);
+            }
+            0 // STATUS_SUCCESS
+        }
+        // NtReadFile
+        136 => {
+            let Some(fd) = win32_handle_to_fd(arg1) else {
+                return -1073741816i32 as i64;
+            };
+            let io_status = stack_arg(frame.rsp, 0);
+            let buf_ptr = stack_arg(frame.rsp, 1);
+            let len = (stack_arg(frame.rsp, 2) as u32).min(65536) as usize;
+            let mut buf = vec![0u8; len];
+            let n = crate::vfs::read(fd, &mut buf);
+            if n < 0 {
+                return -1073741823i32 as i64;
+            }
+            if n > 0 && copy_to_user(buf_ptr, &buf[..n as usize]).is_err() {
+                return -1073741819i32 as i64;
+            }
+            if io_status != 0 {
+                let iosb = [0u64, n as u64];
+                let _ = write_user_val(io_status, &iosb);
+            }
+            0
+        }
+        // NtQueryVolumeInformationFile
+        137 => {
+            let fs_class = stack_arg(frame.rsp, 0) as u32;
+            if fs_class == 4 && arg4 >= 8 && arg3 != 0 {
+                let dev_type: u32 = match win32_handle_to_fd(arg1) {
+                    Some(0..=2) => 0x0000_0050, // FILE_DEVICE_CONSOLE
+                    _ => 0x0000_0007,           // FILE_DEVICE_DISK
+                };
+                let info = [dev_type, 0u32];
+                let _ = write_user_val(arg3, &info);
+                if arg2 != 0 {
+                    let iosb = [0u64, 8u64];
+                    let _ = write_user_val(arg2, &iosb);
+                }
+                0
+            } else {
+                -1073741811i32 as i64 // STATUS_INVALID_PARAMETER
+            }
+        }
         // BCryptGenRandom / ProcessPrng
         140 => {
             let len = (arg3 as usize).min(4096);
