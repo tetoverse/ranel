@@ -104,6 +104,7 @@ pub struct SandboxConfig<'a> {
     pub allow_unknown_apis: bool,
     pub stealth: bool,
     pub screenshot: bool,
+    #[allow(dead_code)]
     pub gui: bool,
     pub elf_bytes: &'a [u8],
     pub stdin_bytes: &'a [u8],

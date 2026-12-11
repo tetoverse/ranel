@@ -21,7 +21,6 @@ const BORDER_W: i32 = 2;
 
 #[derive(Clone)]
 struct Window {
-    hwnd: u64,
     title: String,
     x: i32,
     y: i32,
@@ -136,7 +135,6 @@ pub fn create_window(class_name: &str, title: &str, x: i32, y: i32, w: i32, h: i
     st.windows.insert(
         hwnd,
         Window {
-            hwnd,
             title: String::from(title),
             x: win_x,
             y: win_y,

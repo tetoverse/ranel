@@ -22,6 +22,7 @@ pub struct InputEvent {
     pub value: i32,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub enum GuiEvent {
     KeyDown(u16, u8),
