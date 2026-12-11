@@ -8,9 +8,11 @@ mod allocator;
 mod apic;
 mod audit;
 mod elf;
+mod fb;
 mod fw_cfg;
 mod gdt;
 mod hardening;
+mod input;
 mod inspect;
 mod interrupts;
 mod memory;
@@ -26,6 +28,7 @@ mod usercopy;
 mod usermode;
 mod vfs;
 mod win32;
+mod wingui;
 mod winreg;
 
 use alloc::{boxed::Box, string::String, vec::Vec};
@@ -61,7 +64,7 @@ fn enable_sse() {
 fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     enable_sse();
     let (smep, smap) = hardening::enable_cpu_protections();
-    serial_println!("[ranel] kernel booted (Phase 10)");
+    serial_println!("[ranel] kernel booted (Phase 11)");
     serial_println!("[ranel] CPU protections: SMEP={}, SMAP={}", smep, smap);
 
     gdt::init();
@@ -82,6 +85,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     let mut mapper = unsafe { memory::init(phys_mem_offset) };
     let mut frame_allocator =
         unsafe { memory::BootInfoFrameAllocator::init(&boot_info.memory_regions) };
+    fb::init(boot_info.framebuffer.as_mut(), &mapper);
+    input::init();
 
     let usable_mib = frame_allocator.usable_bytes() / (1024 * 1024);
     serial_println!(
@@ -170,6 +175,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             sandbox::set_deterministic(cfg.deterministic);
             hardening::configure(cfg.policy, cfg.no_rwx);
             inspect::init(cfg.inspect, cfg.allow_unknown_apis, cfg.stealth);
+            fb::set_screenshot_enabled(cfg.screenshot);
+            wingui::init();
             winreg::init();
             win32::reset_runtime();
             audit::init(cfg.audit, if is_pe { "pe32+" } else { "elf64" });
