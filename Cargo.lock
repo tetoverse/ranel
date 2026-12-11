@@ -353,6 +353,10 @@ name = "ranel-guest-std"
 version = "0.1.0"
 
 [[package]]
+name = "ranel-guest-win"
+version = "0.1.0"
+
+[[package]]
 name = "ranel-kernel"
 version = "0.1.0"
 dependencies = [
