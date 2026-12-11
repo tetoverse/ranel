@@ -5,8 +5,10 @@
 extern crate alloc;
 
 mod allocator;
+mod apic;
 mod audit;
 mod elf;
+mod fw_cfg;
 mod gdt;
 mod hardening;
 mod interrupts;
@@ -16,6 +18,7 @@ mod qemu;
 mod sandbox;
 mod serial;
 mod signal;
+mod smp;
 mod syscall;
 mod timer;
 mod usercopy;
@@ -56,13 +59,13 @@ fn enable_sse() {
 fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     enable_sse();
     let (smep, smap) = hardening::enable_cpu_protections();
-    serial_println!("[ranel] kernel booted (Phase 8)");
+    serial_println!("[ranel] kernel booted (Phase 9)");
     serial_println!("[ranel] CPU protections: SMEP={}, SMAP={}", smep, smap);
 
     gdt::init();
     interrupts::init_idt();
-    timer::init_pic_and_pit();
-    serial_println!("[ranel] GDT, IDT, and PIT timer initialized");
+    timer::init_timer();
+    serial_println!("[ranel] GDT, IDT, and timer initialized");
 
     x86_64::instructions::interrupts::int3();
     serial_println!("[ranel] IDT breakpoint self-test passed");
@@ -114,14 +117,52 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     signal::init();
     serial_println!("[ranel] syscall/sysret and signal subsystem initialized");
 
-    if let Some(ramdisk_addr) = boot_info.ramdisk_addr.into_option() {
+    smp::init(
+        boot_info.rsdp_addr.into_option(),
+        &mut mapper,
+        &mut frame_allocator,
+        phys_mem_offset,
+    );
+
+    if fw_cfg::is_present()
+        && fw_cfg::has_file("opt/ranel.snapshot-mode")
+        && !fw_cfg::has_file("opt/ranel.payload")
+    {
+        serial_println!("[ranel] SNAPSHOT-READY");
+        while !fw_cfg::has_file("opt/ranel.payload") {
+            core::hint::spin_loop();
+        }
+    }
+
+    let fw_payload = fw_cfg::load_file_mapped(
+        "opt/ranel.payload",
+        &mut mapper,
+        &mut frame_allocator,
+        phys_mem_offset,
+    );
+    let ramdisk_opt: Option<&'static [u8]> = if fw_payload.is_some() {
+        serial_println!(
+            "[ranel] loaded RNL2 payload via fw_cfg DMA ({} bytes)",
+            fw_payload.unwrap().len()
+        );
+        fw_payload
+    } else if let Some(ramdisk_addr) = boot_info.ramdisk_addr.into_option() {
         if boot_info.ramdisk_len > 0 {
-            let ramdisk_bytes = unsafe {
+            Some(unsafe {
                 core::slice::from_raw_parts(
                     ramdisk_addr as *const u8,
                     boot_info.ramdisk_len as usize,
                 )
-            };
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(ramdisk_bytes) = ramdisk_opt {
+        {
             let cfg = sandbox::parse_ramdisk(ramdisk_bytes).expect("invalid ramdisk");
             let is_pe = cfg.elf_bytes.starts_with(b"MZ");
             sandbox::set_deterministic(cfg.deterministic);
