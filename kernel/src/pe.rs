@@ -1,3 +1,4 @@
+use alloc::format;
 use alloc::string::String;
 use x86_64::structures::paging::mapper::{MappedFrame, TranslateResult};
 use x86_64::structures::paging::{
@@ -8,7 +9,7 @@ use x86_64::VirtAddr;
 use crate::qemu::{exit_qemu, QemuExitCode};
 use crate::serial_println;
 use crate::syscall::{USER_ADDR_MAX, USER_ADDR_MIN};
-use crate::win32::{resolve_import, shim_addr_for_id, WIN32_UNSUPPORTED_ID};
+use crate::win32::{resolve_or_stub, shim_addr_for_id};
 
 pub const PE_DEFAULT_BASE: u64 = 0x0000_0000_0040_0000;
 
@@ -416,7 +417,8 @@ pub fn load_pe(
                     break;
                 }
                 let shim_id = if (thunk_val & (1u64 << 63)) != 0 {
-                    WIN32_UNSUPPORTED_ID
+                    let ord = format!("#{}", thunk_val & 0xFFFF);
+                    resolve_or_stub(&dll_name, &ord)
                 } else {
                     let func_name = read_guest_cstr(
                         mapper,
@@ -424,7 +426,7 @@ pub fn load_pe(
                         load_base + (thunk_val & 0x7FFF_FFFF) + 2,
                         256,
                     )?;
-                    resolve_import(&dll_name, &func_name)
+                    resolve_or_stub(&dll_name, &func_name)
                 };
                 write_guest_u64(
                     mapper,
