@@ -13,6 +13,9 @@ const FLAG_POLICY_STRICT: u64 = 1 << 1;
 const FLAG_POLICY_READONLY: u64 = 1 << 2;
 const FLAG_NO_RWX: u64 = 1 << 3;
 const FLAG_AUDIT: u64 = 1 << 4;
+const FLAG_INSPECT: u64 = 1 << 5;
+const FLAG_ALLOW_UNKNOWN_APIS: u64 = 1 << 6;
+const FLAG_STEALTH: u64 = 1 << 7;
 
 #[derive(Clone, Copy)]
 enum PolicyArg {
@@ -48,6 +51,7 @@ enum Mode {
     WinDemo,
     WasmDemo,
     Snapshot,
+    Inspect(PathBuf),
     Run(PathBuf),
 }
 
@@ -81,6 +85,9 @@ struct CliOptions {
     accel: AccelArg,
     cpus: u32,
     use_snapshot: bool,
+    allow_unknown_apis: bool,
+    stealth: bool,
+    report_json: Option<PathBuf>,
     stdin_file: Option<PathBuf>,
     env: Vec<String>,
     mounts: Vec<MountSpec>,
@@ -224,6 +231,9 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
     let mut accel = AccelArg::Auto;
     let mut cpus = 1u32;
     let mut use_snapshot = false;
+    let mut allow_unknown_apis = false;
+    let mut stealth = false;
+    let mut report_json = None;
     let mut stdin_file = None;
     let mut env = Vec::new();
     let mut mounts = Vec::new();
@@ -261,6 +271,28 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
         }
         if arg == "--snapshot" {
             use_snapshot = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--allow-unknown-apis" {
+            allow_unknown_apis = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--stealth" {
+            stealth = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--report" {
+            i += 1;
+            let val = args.get(i).ok_or("--report requires <file|->")?;
+            report_json = Some(PathBuf::from(val));
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--report=") {
+            report_json = Some(PathBuf::from(val));
             i += 1;
             continue;
         }
@@ -411,6 +443,7 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
                 || arg == "win-demo"
                 || arg == "wasm-demo"
                 || arg == "snapshot"
+                || arg == "inspect"
                 || arg == "run")
         {
             subcmd = Some(arg.as_str());
@@ -428,6 +461,10 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
         Some("run") => {
             let path = positional.ok_or("run requires <path-to-elf>")?;
             Mode::Run(PathBuf::from(path))
+        }
+        Some("inspect") => {
+            let path = positional.ok_or("inspect requires <path-to-exe-or-elf>")?;
+            Mode::Inspect(PathBuf::from(path))
         }
         Some("std-demo") => {
             if let Some(extra) = positional {
@@ -475,6 +512,9 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
         accel,
         cpus,
         use_snapshot,
+        allow_unknown_apis,
+        stealth,
+        report_json,
         stdin_file,
         env,
         mounts,
@@ -516,6 +556,7 @@ fn print_usage() {
          \tranel win-demo [options] [-- <guest-args>...]\n\
          \tranel wasm-demo [options] [-- <guest-args>...]\n\
          \tranel snapshot [options]\n\
+         \tranel inspect <path-to-exe-or-elf> [options] [-- <guest-args>...]\n\
          \tranel run <path-to-elf-or-exe> [options] [-- <guest-args>...]\n\
          \n\
          Options:\n\
@@ -532,6 +573,9 @@ fn print_usage() {
          \t--accel <mode>            Accelerator: auto, whpx, kvm, hvf, tcg (default: auto)\n\
          \t--cpus <n>                Number of virtual CPUs (1..64; default: 1)\n\
          \t--snapshot                Restore from pre-warmed snapshot (ranel snapshot)\n\
+         \t--allow-unknown-apis      Synthesize tracked fallback stubs for unknown Win32 DLL exports\n\
+         \t--stealth                 Enable anti-analysis decoy responses\n\
+         \t--report <file|->         Save behavioral inspection JSON report\n\
          \t-v, --verbose             Show bootloader and kernel diagnostic logs\n\
          \t-h, --help                Show this help message"
     );
@@ -767,10 +811,10 @@ fn main() -> ExitCode {
                 .join("release")
                 .join("ranel-guest-wasm")
         }
-        Mode::Run(ref p) => {
+        Mode::Run(ref p) | Mode::Inspect(ref p) => {
             let resolved = resolve_path(p);
             if !resolved.is_file() {
-                eprintln!("[ranel] guest ELF not found: {}", resolved.display());
+                eprintln!("[ranel] guest binary not found: {}", resolved.display());
                 return ExitCode::FAILURE;
             }
             resolved
@@ -845,8 +889,18 @@ fn main() -> ExitCode {
     if opts.no_rwx {
         rnl_flags |= FLAG_NO_RWX;
     }
-    if opts.audit_json.is_some() {
+    if opts.audit_json.is_some() || matches!(opts.mode, Mode::Inspect(_)) {
         rnl_flags |= FLAG_AUDIT;
+    }
+    if matches!(opts.mode, Mode::Inspect(_)) {
+        rnl_flags |= FLAG_INSPECT | FLAG_ALLOW_UNKNOWN_APIS | FLAG_STEALTH;
+    } else {
+        if opts.allow_unknown_apis {
+            rnl_flags |= FLAG_ALLOW_UNKNOWN_APIS;
+        }
+        if opts.stealth {
+            rnl_flags |= FLAG_STEALTH;
+        }
     }
 
     let elf_bytes = fs::read(&guest_path).expect("failed to read guest ELF");
@@ -948,6 +1002,7 @@ fn main() -> ExitCode {
     let mut exit_stats: Option<String> = None;
     let mut active_export: Option<(String, Vec<u8>)> = None;
     let mut audit_json_line: Option<String> = None;
+    let mut inspect_json_line: Option<String> = None;
 
     loop {
         line_buf.clear();
@@ -1026,6 +1081,16 @@ fn main() -> ExitCode {
             }
             continue;
         }
+        if let Some(json_payload) = line
+            .strip_prefix("---RANEL-INSPECT-JSON ")
+            .and_then(|s| s.strip_suffix("---"))
+        {
+            inspect_json_line = Some(json_payload.to_string());
+            if opts.verbose {
+                println!("{}", line);
+            }
+            continue;
+        }
 
         if opts.verbose {
             println!("{}", line);
@@ -1047,6 +1112,11 @@ fn main() -> ExitCode {
             || line.starts_with("[ranel] KERNEL EXCEPTION:")
         {
             eprintln!("{}", line);
+            continue;
+        }
+        if line.starts_with("[ranel] [ALERT:")
+            || line.starts_with("[ranel] dynamic stub:")
+        {
             continue;
         }
         if guest_started {
@@ -1071,6 +1141,28 @@ fn main() -> ExitCode {
                     e
                 );
             }
+        }
+    }
+    if let Some(ref json_str) = inspect_json_line {
+        if let Some(ref report_path) = opts.report_json {
+            if report_path == Path::new("-") {
+                println!("[ranel] inspect: {}", json_str);
+            } else {
+                let resolved = resolve_path(report_path);
+                if let Some(parent) = resolved.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if let Err(e) = fs::write(&resolved, format!("{}\n", json_str)) {
+                    eprintln!(
+                        "[ranel] failed to write --report {}: {}",
+                        resolved.display(),
+                        e
+                    );
+                }
+            }
+        }
+        if matches!(opts.mode, Mode::Inspect(_)) {
+            render_inspect_report(json_str);
         }
     }
     let stats_suffix = exit_stats
@@ -1381,4 +1473,171 @@ fn create_prewarm_snapshot(workspace_root: &Path, qemu: &Path, opts: &CliOptions
         qcow2.display()
     );
     ExitCode::SUCCESS
+}
+
+fn json_extract_u64(json: &str, key: &str) -> Option<u64> {
+    let pat = format!("\"{}\":", key);
+    let idx = json.find(&pat)? + pat.len();
+    let rest = &json[idx..];
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+fn json_extract_str(json: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{}\":\"", key);
+    let idx = json.find(&pat)? + pat.len();
+    let bytes = json[idx..].as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            out.push(bytes[i + 1] as char);
+            i += 2;
+        } else if bytes[i] == b'"' {
+            return Some(out);
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    None
+}
+
+fn json_extract_array_raw<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let pat = format!("\"{}\":[", key);
+    let idx = json.find(&pat)? + pat.len();
+    let bytes = json[idx..].as_bytes();
+    let mut depth = 1i32;
+    let mut in_str = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+        } else {
+            match b {
+                b'"' => in_str = true,
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(&json[idx..idx + i]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn json_split_top_items(raw: &str) -> Vec<&str> {
+    let mut items = Vec::new();
+    if raw.trim().is_empty() {
+        return items;
+    }
+    let bytes = raw.as_bytes();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+        } else {
+            match b {
+                b'"' => in_str = true,
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => depth -= 1,
+                b',' if depth == 0 => {
+                    items.push(raw[start..i].trim());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if start < raw.len() {
+        let tail = raw[start..].trim();
+        if !tail.is_empty() {
+            items.push(tail);
+        }
+    }
+    items
+}
+
+fn unquote_json_str(s: &str) -> String {
+    let trimmed = s.trim();
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
+        inner.replace("\\\"", "\"").replace("\\\\", "\\")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn render_inspect_report(json_str: &str) {
+    let score = json_extract_u64(json_str, "risk_score").unwrap_or(0);
+    let verdict = json_extract_str(json_str, "verdict").unwrap_or_else(|| String::from("UNKNOWN"));
+    println!("--- RANEL BEHAVIORAL REPORT ---");
+    println!("Verdict: {} (Risk Score: {}/100)", verdict, score);
+
+    if let Some(raw_alerts) = json_extract_array_raw(json_str, "alerts") {
+        let alerts = json_split_top_items(raw_alerts);
+        if !alerts.is_empty() {
+            println!("Alerts ({}):", alerts.len());
+            for item in alerts {
+                let cat = json_extract_str(item, "category").unwrap_or_default();
+                let sev = json_extract_u64(item, "severity").unwrap_or(0);
+                let api = json_extract_str(item, "api").unwrap_or_default();
+                let detail = json_extract_str(item, "detail").unwrap_or_default();
+                println!("  [+{}] {}: {} -> {}", sev, cat, api, detail);
+            }
+        }
+    }
+
+    for (label, key) in [
+        ("Registry Writes", "registry_writes"),
+        ("Network Targets", "network_targets"),
+        ("Spawned Commands", "spawned_commands"),
+        ("Unknown APIs (Stubbed)", "unknown_apis"),
+    ] {
+        if let Some(raw) = json_extract_array_raw(json_str, key) {
+            let items = json_split_top_items(raw);
+            if !items.is_empty() {
+                println!("{} ({}):", label, items.len());
+                for it in items {
+                    println!("  - {}", unquote_json_str(it));
+                }
+            }
+        }
+    }
+
+    if let Some(raw_drops) = json_extract_array_raw(json_str, "dropped_files") {
+        let drops = json_split_top_items(raw_drops);
+        if !drops.is_empty() {
+            println!("Dropped Files ({}):", drops.len());
+            for item in drops {
+                let p = json_extract_str(item, "path").unwrap_or_default();
+                let sz = json_extract_u64(item, "size").unwrap_or(0);
+                println!("  - {} ({} B)", p, sz);
+            }
+        }
+    }
 }
