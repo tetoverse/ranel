@@ -80,6 +80,14 @@ cargo run -- run path\to\busybox --mount notes.txt:/in/notes.txt:ro -- grep rane
 cargo run -- wasm-demo --policy strict --no-rwx --audit-json -
 ```
 
+### Inspect an Untrusted Windows `.exe` (`ranel inspect`)
+
+```bash
+cargo run -- inspect path\to\suspect.exe --ram 32M --report report.json
+```
+
+`inspect` enables in-memory Registry, network C2 sinkhole, process-spawn/injection, and anti-analysis traps plus dynamic fallback stubs (`--allow-unknown-apis`, `--stealth`), printing a risk score (`0..100`) and behavioral verdict (`BENIGN`, `SUSPICIOUS`, `MALICIOUS`) without touching the host.
+
 ### CLI Reference
 
 ```text
@@ -89,6 +97,7 @@ Usage:
 	ranel win-demo [options] [-- <guest-args>...]
 	ranel wasm-demo [options] [-- <guest-args>...]
 	ranel snapshot [options]
+	ranel inspect <path-to-exe-or-elf> [options] [-- <guest-args>...]
 	ranel run <path-to-elf-or-exe> [options] [-- <guest-args>...]
 
 Options:
@@ -105,6 +114,9 @@ Options:
 	--accel <mode>            Accelerator: auto, whpx, kvm, hvf, tcg (default: auto)
 	--cpus <n>                Number of virtual CPUs (1..64; default: 1)
 	--snapshot                Restore from pre-warmed snapshot (ranel snapshot)
+	--allow-unknown-apis      Synthesize tracked fallback stubs for unknown Win32 DLL exports
+	--stealth                 Enable anti-analysis decoy responses
+	--report <file|->         Save behavioral inspection JSON report
 	-v, --verbose             Show bootloader and kernel diagnostic logs
 	-h, --help                Show this help message
 ```
@@ -175,6 +187,8 @@ Unsupported syscalls are logged in `--verbose` mode and return `-ENOSYS` (`-38`)
     ├── phase6-test/          # dirs, file mmap, pipe/dup2, eventfd/epoll, signals test
     ├── wasm-runner/          # Embedded wasmi WebAssembly runtime guest (ranel wasm-demo)
     ├── win-hello/            # Standalone Windows PE32+ console .exe test guest
+    ├── win-std/              # Standard Rust std Windows console .exe guest
+    ├── win-behav-sim/        # Synthetic Windows behavioral malware-simulation guest
     └── phase8-sec/           # SMEP/SMAP, EFAULT, no-rwx, readonly, stack guard tests
 ```
 
@@ -182,9 +196,8 @@ Unsupported syscalls are logged in `--verbose` mode and return `-ENOSYS` (`-38`)
 
 See [ROADMAP.md](./ROADMAP.md) for the full 18-phase engineering plan:
 
-- **Completed (Phases 0–9):** Bare-metal boot, Ring 3 ELF64 & PE32+ `.exe` loaders, `tmpfs` & host mounts, extended Linux ABI (`epoll`, signals, static BusyBox, embedded `wasmi`), hardware `SMEP`/`SMAP`, fault-safe `usercopy`, stack guard pages, `--policy`, `--no-rwx`, `--audit-json`, `WHPX`/`KVM`/`HVF` auto-probe, `fw_cfg` DMA fast boot, 1000 Hz x2APIC timer, SMP (`--cpus N`), and pre-warmed snapshots (`ranel snapshot` / `--snapshot`).
-- **Upcoming Flagship Milestones (Phases 10–17):**
-  - Real-world `.exe` behavioral inspection (`ranel inspect`) with full CRT/`*W` APIs, dynamic fallback stubs, and in-memory Registry, network C2, and process-spawn honeypot traps.
+- **Completed (Phases 0–10):** Bare-metal boot, Ring 3 ELF64 & PE32+ `.exe` loaders, `tmpfs` & host mounts, extended Linux ABI (`epoll`, signals, static BusyBox, embedded `wasmi`), hardware `SMEP`/`SMAP`, fault-safe `usercopy`, stack guard pages, `--policy`, `--no-rwx`, `--audit-json`, `WHPX`/`KVM`/`HVF` auto-probe, `fw_cfg` DMA fast boot, 1000 Hz x2APIC timer, SMP (`--cpus N`), pre-warmed snapshots, and `ranel inspect` real-world `.exe` behavioral detonation.
+- **Upcoming Flagship Milestones (Phases 11–17):**
   - Native `--gui` window & headless `--screenshot` capture, Win32 `user32`/`gdi32` GUI, real DLL loader, and 32-bit `WoW64`.
   - Preemptive multi-process scheduler (`fork`/`clone`/`futex`, static Go), dynamic ELF/Alpine/Arch rootfs, VirtIO-GPU 2D/3D + Wayland/X11, time-travel forensics, and a Host Desktop Control Center + SDKs.
 
