@@ -201,6 +201,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                         &mut frame_allocator,
                         phys_mem_offset,
                         loaded.load_base,
+                        loaded.tls_block_addr,
                         &cfg.argv,
                         &cfg.env,
                     )
