@@ -133,9 +133,9 @@ cargo run -- run target\x86_64-unknown-none\debug\ranel-guest-fault
 
 ## Implemented Linux `x86_64` Syscalls
 
-- **Memory:** `mmap` (9, anonymous/fixed), `mprotect` (10), `munmap` (11), `brk` (12)
-- **Filesystem & I/O:** `read` (0), `write` (1), `open` (2), `close` (3), `fstat` (5), `poll` (7), `lseek` (8), `ioctl` (16, `-ENOTTY`), `readv` (19), `writev` (20), `fcntl` (72), `getcwd` (79), `unlink` (87), `openat` (257), `newfstatat` (262), `unlinkat` (263), `statx` (332, `-ENOSYS` fallback)
-- **Process, TLS & System:** `rt_sigaction` (13), `rt_sigprocmask` (14), `getpid` (39), `exit` (60), `uname` (63), `getuid` (102), `getgid` (104), `geteuid` (107), `getegid` (108), `sigaltstack` (131), `arch_prctl` (158, `ARCH_SET_FS`/`ARCH_GET_FS`), `gettid` (186), `sched_getaffinity` (204), `set_tid_address` (218), `clock_gettime` (228), `exit_group` (231), `getrandom` (318)
+- **Memory:** `mmap` (9, anonymous, `MAP_FIXED`, and file-backed), `mprotect` (10), `munmap` (11), `brk` (12)
+- **Filesystem & I/O:** `read` (0), `write` (1), `open` (2), `close` (3), `fstat` (5), `poll` (7), `lseek` (8), `ioctl` (16, `-ENOTTY`), `pread64` (17), `pwrite64` (18), `readv` (19), `writev` (20), `pipe` (22), `dup` (32), `dup2` (33), `fcntl` (72), `ftruncate` (77), `getcwd` (79), `chdir` (80), `fchdir` (81), `rename` (82), `mkdir` (83), `rmdir` (84), `unlink` (87), `readlink` (89), `statfs` (137), `fstatfs` (138), `getdents64` (217), `epoll_wait` (232), `epoll_ctl` (233), `openat` (257), `mkdirat` (258), `newfstatat` (262), `unlinkat` (263), `renameat` (264), `readlinkat` (267), `ppoll` (271), `epoll_pwait` (281), `eventfd` (284), `eventfd2` (290), `epoll_create1` (291), `dup3` (292), `pipe2` (293), `renameat2` (316), `statx` (332, `-ENOSYS` fallback)
+- **Process, Signals, TLS & System:** `rt_sigaction` (13), `rt_sigprocmask` (14), `rt_sigreturn` (15), `getpid` (39), `exit` (60), `kill` (62), `uname` (63), `getuid` (102), `getgid` (104), `geteuid` (107), `getegid` (108), `sigaltstack` (131), `arch_prctl` (158, `ARCH_SET_FS`/`ARCH_GET_FS`), `gettid` (186), `sched_getaffinity` (204), `set_tid_address` (218), `clock_gettime` (228), `exit_group` (231), `tgkill` (234), `getrandom` (318)
 
 Unsupported syscalls are logged in `--verbose` mode and return `-ENOSYS` (`-38`).
 
@@ -154,7 +154,8 @@ Unsupported syscalls are logged in `--verbose` mode and return `-ENOSYS` (`-38`)
     ├── loop/                 # Infinite loop timeout test
     ├── oom/                  # sys_brk RAM exhaustion test
     ├── std-app/              # Full Rust std + tmpfs musl test binary
-    └── phase5-test/          # argv, env, stdin, mount, output, deterministic test
+    ├── phase5-test/          # argv, env, stdin, mount, output, deterministic test
+    └── phase6-test/          # dirs, file mmap, pipe/dup2, eventfd/epoll, signals test
 ```
 
 ## Current Limitations
