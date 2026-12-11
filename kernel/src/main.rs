@@ -12,6 +12,7 @@ mod memory;
 mod qemu;
 mod sandbox;
 mod serial;
+mod signal;
 mod syscall;
 mod timer;
 mod usermode;
@@ -49,7 +50,7 @@ fn enable_sse() {
 
 fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     enable_sse();
-    serial_println!("[ranel] kernel booted (Phase 5)");
+    serial_println!("[ranel] kernel booted (Phase 6)");
 
     gdt::init();
     interrupts::init_idt();
@@ -103,7 +104,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     );
 
     syscall::init();
-    serial_println!("[ranel] syscall/sysret initialized");
+    signal::init();
+    serial_println!("[ranel] syscall/sysret and signal subsystem initialized");
 
     if let Some(ramdisk_addr) = boot_info.ramdisk_addr.into_option() {
         if boot_info.ramdisk_len > 0 {
