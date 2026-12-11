@@ -8,14 +8,19 @@ use x86_64::structures::paging::{
 };
 use x86_64::VirtAddr;
 
+use crate::hardening::{self, SyscallPolicy};
 use crate::memory::BootInfoFrameAllocator;
-use crate::qemu::{exit_qemu, QemuExitCode};
+use crate::qemu::QemuExitCode;
 use crate::serial_println;
 use crate::syscall::{USER_ADDR_MAX, USER_ADDR_MIN};
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 pub const DEFAULT_RAM_LIMIT_BYTES: u64 = 16 * 1024 * 1024;
 pub const FLAG_DETERMINISTIC: u64 = 1 << 0;
+pub const FLAG_POLICY_STRICT: u64 = 1 << 1;
+pub const FLAG_POLICY_READONLY: u64 = 1 << 2;
+pub const FLAG_NO_RWX: u64 = 1 << 3;
+pub const FLAG_AUDIT: u64 = 1 << 4;
 
 pub const GUEST_BRK_MIN_BASE: u64 = 0x0000_0000_1000_0000;
 const GUEST_BRK_MAX_LIMIT: u64 = 0x0000_0000_2000_0000;
@@ -27,6 +32,7 @@ const MAP_ANONYMOUS: u64 = 0x20;
 const PROT_WRITE: u64 = 0x2;
 const PROT_EXEC: u64 = 0x4;
 
+const EACCES: i64 = -13;
 const EINVAL: i64 = -22;
 const ENOMEM: i64 = -12;
 
@@ -78,6 +84,9 @@ pub struct SandboxConfig<'a> {
     pub timeout_ms: u64,
     pub ram_limit_bytes: u64,
     pub deterministic: bool,
+    pub policy: SyscallPolicy,
+    pub no_rwx: bool,
+    pub audit: bool,
     pub elf_bytes: &'a [u8],
     pub stdin_bytes: &'a [u8],
     pub argv: Vec<String>,
@@ -229,10 +238,21 @@ pub fn parse_ramdisk(ramdisk: &[u8]) -> Result<SandboxConfig<'_>, &'static str> 
             raw_ram
         };
 
+        let policy = if (flags & FLAG_POLICY_STRICT) != 0 {
+            SyscallPolicy::Strict
+        } else if (flags & FLAG_POLICY_READONLY) != 0 {
+            SyscallPolicy::ReadOnly
+        } else {
+            SyscallPolicy::Default
+        };
+
         Ok(SandboxConfig {
             timeout_ms,
             ram_limit_bytes,
             deterministic: (flags & FLAG_DETERMINISTIC) != 0,
+            policy,
+            no_rwx: (flags & FLAG_NO_RWX) != 0,
+            audit: (flags & FLAG_AUDIT) != 0,
             elf_bytes,
             stdin_bytes,
             argv,
@@ -261,6 +281,9 @@ pub fn parse_ramdisk(ramdisk: &[u8]) -> Result<SandboxConfig<'_>, &'static str> 
             timeout_ms,
             ram_limit_bytes,
             deterministic: false,
+            policy: SyscallPolicy::Default,
+            no_rwx: false,
+            audit: false,
             elf_bytes: &ramdisk[32..total],
             stdin_bytes: &[],
             argv: Vec::new(),
@@ -273,6 +296,9 @@ pub fn parse_ramdisk(ramdisk: &[u8]) -> Result<SandboxConfig<'_>, &'static str> 
             timeout_ms: DEFAULT_TIMEOUT_MS,
             ram_limit_bytes: DEFAULT_RAM_LIMIT_BYTES,
             deterministic: false,
+            policy: SyscallPolicy::Default,
+            no_rwx: false,
+            audit: false,
             elf_bytes: ramdisk,
             stdin_bytes: &[],
             argv: Vec::new(),
@@ -288,6 +314,7 @@ pub fn parse_ramdisk(ramdisk: &[u8]) -> Result<SandboxConfig<'_>, &'static str> 
 struct SandboxRuntime {
     ram_limit_bytes: u64,
     guest_mapped_bytes: u64,
+    peak_mapped_bytes: u64,
     brk_base: u64,
     brk_current: u64,
     brk_mapped_end: u64,
@@ -314,7 +341,7 @@ pub fn init_runtime(
             initial_bytes / 1024,
             ram_limit_bytes / 1024
         );
-        exit_qemu(QemuExitCode::OutOfMemory);
+        crate::audit::emit_and_exit("out_of_memory", 137, None, QemuExitCode::OutOfMemory);
     }
 
     let aligned_elf_end = (elf_max_vaddr.saturating_add(4095)) & !4095;
@@ -327,6 +354,7 @@ pub fn init_runtime(
     *RUNTIME.lock() = Some(SandboxRuntime {
         ram_limit_bytes,
         guest_mapped_bytes: initial_bytes,
+        peak_mapped_bytes: initial_bytes,
         brk_base,
         brk_current: brk_base,
         brk_mapped_end: brk_base,
@@ -342,6 +370,14 @@ pub fn guest_used_kib() -> u64 {
         .lock()
         .as_ref()
         .map(|rt| rt.guest_mapped_bytes / 1024)
+        .unwrap_or(0)
+}
+
+pub fn peak_guest_kib() -> u64 {
+    RUNTIME
+        .lock()
+        .as_ref()
+        .map(|rt| rt.peak_mapped_bytes / 1024)
         .unwrap_or(0)
 }
 
@@ -372,7 +408,7 @@ pub fn sys_brk(new_brk: u64) -> i64 {
             rt.ram_limit_bytes / 1024
         );
         drop(guard);
-        exit_qemu(QemuExitCode::OutOfMemory);
+        crate::audit::emit_and_exit("out_of_memory", 137, None, QemuExitCode::OutOfMemory);
     }
 
     let start_page = Page::<Size4KiB>::containing_address(VirtAddr::new(rt.brk_mapped_end));
@@ -390,7 +426,7 @@ pub fn sys_brk(new_brk: u64) -> i64 {
                 "[ranel] SANDBOX KILLED: Out of Memory (host physical frames exhausted)"
             );
             drop(guard);
-            exit_qemu(QemuExitCode::OutOfMemory);
+            crate::audit::emit_and_exit("out_of_memory", 137, None, QemuExitCode::OutOfMemory);
         };
         let frame_virt = rt.phys_mem_offset + frame.start_address().as_u64();
         unsafe {
@@ -408,13 +444,14 @@ pub fn sys_brk(new_brk: u64) -> i64 {
             {
                 serial_println!("[ranel] SANDBOX KILLED: Out of Memory (page table map failed)");
                 drop(guard);
-                exit_qemu(QemuExitCode::OutOfMemory);
+                crate::audit::emit_and_exit("out_of_memory", 137, None, QemuExitCode::OutOfMemory);
             }
         }
         x86_64::instructions::tlb::flush(page.start_address());
     }
 
     rt.guest_mapped_bytes = total_bytes;
+    rt.peak_mapped_bytes = rt.peak_mapped_bytes.max(total_bytes);
     rt.brk_mapped_end = new_mapped_end;
     rt.brk_current = new_brk;
     new_brk as i64
@@ -434,9 +471,24 @@ fn flags_from_prot(prot: u64) -> PageTableFlags {
     flags
 }
 
+fn check_prot_policy(prot: u64) -> Result<(), i64> {
+    if hardening::no_rwx() && (prot & PROT_WRITE) != 0 && (prot & PROT_EXEC) != 0 {
+        crate::audit::record_policy_denial();
+        return Err(EACCES);
+    }
+    if !hardening::allows_exec_mmap() && (prot & PROT_EXEC) != 0 {
+        crate::audit::record_policy_denial();
+        return Err(EACCES);
+    }
+    Ok(())
+}
+
 pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> i64 {
     if len == 0 {
         return EINVAL;
+    }
+    if let Err(e) = check_prot_policy(prot) {
+        return e;
     }
 
     let file_data: Option<Vec<u8>> = if (flags & MAP_ANONYMOUS) == 0 {
@@ -508,14 +560,24 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64
                         rt.ram_limit_bytes / 1024
                     );
                     drop(guard);
-                    exit_qemu(QemuExitCode::OutOfMemory);
+                    crate::audit::emit_and_exit(
+                        "out_of_memory",
+                        137,
+                        None,
+                        QemuExitCode::OutOfMemory,
+                    );
                 }
                 let Some(frame) = rt.frame_allocator.allocate_frame() else {
                     serial_println!(
                         "[ranel] SANDBOX KILLED: Out of Memory (host physical frames exhausted)"
                     );
                     drop(guard);
-                    exit_qemu(QemuExitCode::OutOfMemory);
+                    crate::audit::emit_and_exit(
+                        "out_of_memory",
+                        137,
+                        None,
+                        QemuExitCode::OutOfMemory,
+                    );
                 };
                 let frame_virt = rt.phys_mem_offset + frame.start_address().as_u64();
                 unsafe {
@@ -536,6 +598,7 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64
                 }
                 x86_64::instructions::tlb::flush(page.start_address());
                 rt.guest_mapped_bytes = next_total;
+                rt.peak_mapped_bytes = rt.peak_mapped_bytes.max(next_total);
                 frame.start_address().as_u64()
             }
             TranslateResult::Mapped {
@@ -601,6 +664,9 @@ pub fn sys_munmap(addr: u64, len: u64) -> i64 {
 pub fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
     if len == 0 || (addr & 4095) != 0 || addr < USER_ADDR_MIN {
         return EINVAL;
+    }
+    if let Err(e) = check_prot_policy(prot) {
+        return e;
     }
     let Some(aligned_len) = len.checked_add(4095).map(|v| v & !4095) else {
         return EINVAL;
