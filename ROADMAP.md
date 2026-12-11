@@ -69,17 +69,17 @@ Expand syscall and VFS coverage so unmodified static Linux tooling runs out of t
   - Static Go CLI binary compiled with `CGO_ENABLED=0 GOOS=linux GOARCH=amd64`.
   - Embedded scripting / Wasm runtimes (Lua, QuickJS, MicroPython, Wasmtime/Wasmi) packaged as `ranel` guests for executing untrusted Python/JS/Wasm snippets in milliseconds.
 
-## Phase 7: Windows Console `.exe` Support (PE32+ Loader & Minimal Win32 Shim)
+## Phase 7: Windows Console `.exe` Support (PE32+ Loader & Minimal Win32 Shim) [Completed]
 
 Support standalone Windows console executables alongside Linux ELF64 binaries:
 
-- [ ] **Format Auto-Detection & PE32+ Loader (`kernel/src/pe.rs`):** Detect `MZ`/`PE\0\0` headers alongside `\x7fELF`, map PE sections (`.text`, `.rdata`, `.data`, `.bss`) with `W^X` flags, and apply `.reloc` base relocations when not loaded at preferred `ImageBase`.
-- [ ] **TEB/PEB & `GS` Segment Setup:** Configure `IA32_GS_BASE` MSR and allocate a minimal Process Environment Block (PEB) and Thread Environment Block (TEB) in user address space for Windows CRT initialization.
-- [ ] **Import Address Table (IAT) Resolver & Ring 3 Win32 Shim:** Resolve imports against an embedded Ring 3 shim DLL/table translating Win32 API calls into `ranel` syscalls:
-  - Console/File I/O: `GetStdHandle`, `WriteFile`, `WriteConsoleA/W`, `ReadFile`, `CreateFileA/W`, `CloseHandle`, `GetFileSizeEx`, `SetFilePointerEx`, `DeleteFileA/W`.
-  - Memory: `VirtualAlloc`, `VirtualFree`, `VirtualProtect`, `GetProcessHeap`, `HeapAlloc`, `HeapReAlloc`, `HeapFree`.
-  - Process/System: `GetCommandLineA/W`, `GetEnvironmentStringsW`, `GetModuleHandleA/W`, `GetProcAddress`, `QueryPerformanceCounter`, `GetSystemTimeAsFileTime`, `GetCurrentProcessId`, `GetCurrentThreadId`, `ExitProcess`, `TerminateProcess`, `GetLastError`, `SetLastError`.
-- [ ] **Verification Guest:** Compile a standalone Windows console `.exe` (C/Rust `x86_64-pc-windows-msvc` or `-gnu`) and execute it under `--ram` and `--timeout` guards.
+- [x] **Format Auto-Detection & PE32+ Loader (`kernel/src/pe.rs`):** Detect `MZ`/`PE\0\0` headers alongside `\x7fELF`, map PE sections (`.text`, `.rdata`, `.data`, `.bss`) with `W^X` flags, and apply `.reloc` base relocations when not loaded at preferred `ImageBase`.
+- [x] **TEB/PEB & `GS` Segment Setup:** Configure `IA32_GS_BASE` MSR and allocate a minimal Process Environment Block (PEB) and Thread Environment Block (TEB) in user address space for Windows CRT initialization.
+- [x] **Import Address Table (IAT) Resolver & Ring 3 Win32 Shim:** Resolve imports against an embedded Ring 3 shim trampoline table translating Win32 API calls into `ranel` syscalls:
+  - Console/File I/O: `GetStdHandle`, `WriteFile`, `WriteConsoleA`, `ReadFile`, `CreateFileA`, `CloseHandle`, `GetFileSizeEx`, `SetFilePointerEx`, `DeleteFileA`.
+  - Memory: `VirtualAlloc`, `VirtualFree`, `VirtualProtect`, `GetProcessHeap`, `HeapAlloc`, `HeapFree`.
+  - Process/System: `GetCommandLineA`, `GetModuleHandleA`, `GetProcAddress`, `QueryPerformanceCounter`, `QueryPerformanceFrequency`, `GetSystemTimeAsFileTime`, `GetCurrentProcessId`, `GetCurrentThreadId`, `ExitProcess`, `TerminateProcess`, `GetLastError`, `SetLastError`, `IsDebuggerPresent`.
+- [x] **Verification Guest:** Compile a standalone Windows console `.exe` (`guests/win-hello`) and execute it under `--ram` and `--timeout` guards (`ranel win-demo`).
 
 ## Phase 8: Security Hardening & Kernel Self-Defense
 
