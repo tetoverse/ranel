@@ -80,6 +80,19 @@ cargo run -- run path\to\busybox --mount notes.txt:/in/notes.txt:ro -- grep rane
 cargo run -- wasm-demo --policy strict --no-rwx --audit-json -
 ```
 
+### Launch Live Linux & Windows GUI Windows (`--gui` / `--screenshot`)
+
+```bash
+# Interactive Linux /dev/fb0 + PS/2 evdev GUI window
+cargo run -- gui-demo --gui -- --interactive
+
+# Interactive Native Windows PE32+ (user32 + gdi32) GUI window
+cargo run -- win-gui-demo --gui --ram 32M -- --interactive
+
+# Headless PNG screenshot capture
+cargo run -- win-gui-demo --ram 32M --screenshot win-gui.png
+```
+
 ### Inspect an Untrusted Windows `.exe` (`ranel inspect`)
 
 ```bash
@@ -96,6 +109,8 @@ Usage:
 	ranel std-demo [options] [-- <guest-args>...]
 	ranel win-demo [options] [-- <guest-args>...]
 	ranel wasm-demo [options] [-- <guest-args>...]
+	ranel gui-demo [options] [-- <guest-args>...]
+	ranel win-gui-demo [options] [-- <guest-args>...]
 	ranel snapshot [options]
 	ranel inspect <path-to-exe-or-elf> [options] [-- <guest-args>...]
 	ranel run <path-to-elf-or-exe> [options] [-- <guest-args>...]
@@ -117,6 +132,8 @@ Options:
 	--allow-unknown-apis      Synthesize tracked fallback stubs for unknown Win32 DLL exports
 	--stealth                 Enable anti-analysis decoy responses
 	--report <file|->         Save behavioral inspection JSON report
+	--gui[=sdl|gtk|vnc:PORT]  Open live QEMU graphical display window
+	--screenshot <file.png>   Capture final framebuffer to a PNG file
 	-v, --verbose             Show bootloader and kernel diagnostic logs
 	-h, --help                Show this help message
 ```
@@ -189,6 +206,8 @@ Unsupported syscalls are logged in `--verbose` mode and return `-ENOSYS` (`-38`)
     ├── win-hello/            # Standalone Windows PE32+ console .exe test guest
     ├── win-std/              # Standard Rust std Windows console .exe guest
     ├── win-behav-sim/        # Synthetic Windows behavioral malware-simulation guest
+    ├── gui-demo/             # Linux /dev/fb0 + evdev graphical GUI guest
+    ├── win-gui-demo/         # Native Win32 user32/gdi32 graphical GUI guest
     └── phase8-sec/           # SMEP/SMAP, EFAULT, no-rwx, readonly, stack guard tests
 ```
 
@@ -196,9 +215,9 @@ Unsupported syscalls are logged in `--verbose` mode and return `-ENOSYS` (`-38`)
 
 See [ROADMAP.md](./ROADMAP.md) for the full 18-phase engineering plan:
 
-- **Completed (Phases 0–10):** Bare-metal boot, Ring 3 ELF64 & PE32+ `.exe` loaders, `tmpfs` & host mounts, extended Linux ABI (`epoll`, signals, static BusyBox, embedded `wasmi`), hardware `SMEP`/`SMAP`, fault-safe `usercopy`, stack guard pages, `--policy`, `--no-rwx`, `--audit-json`, `WHPX`/`KVM`/`HVF` auto-probe, `fw_cfg` DMA fast boot, 1000 Hz x2APIC timer, SMP (`--cpus N`), pre-warmed snapshots, and `ranel inspect` real-world `.exe` behavioral detonation.
-- **Upcoming Flagship Milestones (Phases 11–17):**
-  - Native `--gui` window & headless `--screenshot` capture, Win32 `user32`/`gdi32` GUI, real DLL loader, and 32-bit `WoW64`.
+- **Completed (Phases 0–11):** Bare-metal boot, Ring 3 ELF64 & PE32+ `.exe` loaders, `tmpfs` & host mounts, extended Linux ABI (`epoll`, signals, static BusyBox, embedded `wasmi`), hardware `SMEP`/`SMAP`, fault-safe `usercopy`, stack guard pages, `--policy`, `--no-rwx`, `--audit-json`, `WHPX`/`KVM`/`HVF` auto-probe, `fw_cfg` DMA fast boot, 1000 Hz x2APIC timer, SMP (`--cpus N`), pre-warmed snapshots, `ranel inspect` real-world `.exe` behavioral detonation, and `--gui` / `--screenshot` with Linux `/dev/fb0` + PS/2 `evdev` + Win32 `user32`/`gdi32` GUI.
+- **Upcoming Flagship Milestones (Phases 12–17):**
+  - Real PE DLL loader (`LoadLibrary`/`GetProcAddress`, SEH) and 32-bit Windows (`WoW64`).
   - Preemptive multi-process scheduler (`fork`/`clone`/`futex`, static Go), dynamic ELF/Alpine/Arch rootfs, VirtIO-GPU 2D/3D + Wayland/X11, time-travel forensics, and a Host Desktop Control Center + SDKs.
 
 ## Current Limitations
