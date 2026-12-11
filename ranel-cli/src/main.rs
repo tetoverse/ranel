@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::time::UNIX_EPOCH;
 
 const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_RAM_LIMIT_BYTES: u64 = 16 * 1024 * 1024;
@@ -19,11 +21,33 @@ enum PolicyArg {
     ReadOnly,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AccelArg {
+    Auto,
+    Whpx,
+    Kvm,
+    Hvf,
+    Tcg,
+}
+
+impl AccelArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            AccelArg::Auto => "auto",
+            AccelArg::Whpx => "whpx",
+            AccelArg::Kvm => "kvm",
+            AccelArg::Hvf => "hvf",
+            AccelArg::Tcg => "tcg",
+        }
+    }
+}
+
 enum Mode {
     Demo,
     StdDemo,
     WinDemo,
     WasmDemo,
+    Snapshot,
     Run(PathBuf),
 }
 
@@ -54,6 +78,9 @@ struct CliOptions {
     policy: PolicyArg,
     no_rwx: bool,
     audit_json: Option<PathBuf>,
+    accel: AccelArg,
+    cpus: u32,
+    use_snapshot: bool,
     stdin_file: Option<PathBuf>,
     env: Vec<String>,
     mounts: Vec<MountSpec>,
@@ -194,6 +221,9 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
     let mut policy = PolicyArg::Default;
     let mut no_rwx = false;
     let mut audit_json = None;
+    let mut accel = AccelArg::Auto;
+    let mut cpus = 1u32;
+    let mut use_snapshot = false;
     let mut stdin_file = None;
     let mut env = Vec::new();
     let mut mounts = Vec::new();
@@ -226,6 +256,45 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
         }
         if arg == "--no-rwx" {
             no_rwx = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--snapshot" {
+            use_snapshot = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--accel" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or("--accel requires auto|whpx|kvm|hvf|tcg")?;
+            accel = parse_accel(val)?;
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--accel=") {
+            accel = parse_accel(val)?;
+            i += 1;
+            continue;
+        }
+        if arg == "--cpus" {
+            i += 1;
+            let val = args.get(i).ok_or("--cpus requires a positive integer")?;
+            cpus = val
+                .parse::<u32>()
+                .ok()
+                .filter(|&n| n >= 1 && n <= 64)
+                .ok_or_else(|| format!("invalid --cpus '{}' (expected 1..64)", val))?;
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--cpus=") {
+            cpus = val
+                .parse::<u32>()
+                .ok()
+                .filter(|&n| n >= 1 && n <= 64)
+                .ok_or_else(|| format!("invalid --cpus '{}' (expected 1..64)", val))?;
             i += 1;
             continue;
         }
@@ -341,6 +410,7 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
                 || arg == "std-demo"
                 || arg == "win-demo"
                 || arg == "wasm-demo"
+                || arg == "snapshot"
                 || arg == "run")
         {
             subcmd = Some(arg.as_str());
@@ -377,6 +447,12 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
             }
             Mode::WasmDemo
         }
+        Some("snapshot") => {
+            if let Some(extra) = positional {
+                return Err(format!("unexpected argument: {}", extra));
+            }
+            Mode::Snapshot
+        }
         Some("demo") | None => {
             if let Some(extra) = positional {
                 return Err(format!("unexpected argument: {} (did you mean `run`?)", extra));
@@ -396,12 +472,29 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
         policy,
         no_rwx,
         audit_json,
+        accel,
+        cpus,
+        use_snapshot,
         stdin_file,
         env,
         mounts,
         outputs,
         guest_args,
     })
+}
+
+fn parse_accel(s: &str) -> Result<AccelArg, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(AccelArg::Auto),
+        "whpx" => Ok(AccelArg::Whpx),
+        "kvm" => Ok(AccelArg::Kvm),
+        "hvf" => Ok(AccelArg::Hvf),
+        "tcg" => Ok(AccelArg::Tcg),
+        _ => Err(format!(
+            "invalid --accel '{}' (expected auto|whpx|kvm|hvf|tcg)",
+            s
+        )),
+    }
 }
 
 fn parse_policy(s: &str) -> Result<PolicyArg, String> {
@@ -422,6 +515,7 @@ fn print_usage() {
          \tranel std-demo [options] [-- <guest-args>...]\n\
          \tranel win-demo [options] [-- <guest-args>...]\n\
          \tranel wasm-demo [options] [-- <guest-args>...]\n\
+         \tranel snapshot [options]\n\
          \tranel run <path-to-elf-or-exe> [options] [-- <guest-args>...]\n\
          \n\
          Options:\n\
@@ -435,6 +529,9 @@ fn print_usage() {
          \t--policy <mode>           Syscall policy: default, strict, readonly\n\
          \t--no-rwx                  Reject simultaneous PROT_WRITE | PROT_EXEC\n\
          \t--audit-json <file|->     Emit structured JSON execution audit\n\
+         \t--accel <mode>            Accelerator: auto, whpx, kvm, hvf, tcg (default: auto)\n\
+         \t--cpus <n>                Number of virtual CPUs (1..64; default: 1)\n\
+         \t--snapshot                Restore from pre-warmed snapshot (ranel snapshot)\n\
          \t-v, --verbose             Show bootloader and kernel diagnostic logs\n\
          \t-h, --help                Show this help message"
     );
@@ -595,7 +692,17 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    let qemu = find_qemu().unwrap_or_else(|| {
+        eprintln!("[ranel] qemu-system-x86_64 not found in PATH or Program Files");
+        std::process::exit(1);
+    });
+
+    if matches!(opts.mode, Mode::Snapshot) {
+        return create_prewarm_snapshot(workspace_root, &qemu, &opts);
+    }
+
     let guest_path = match opts.mode {
+        Mode::Snapshot => unreachable!(),
         Mode::Demo => {
             if let Err(code) = build_target(
                 workspace_root,
@@ -720,7 +827,7 @@ fn main() -> ExitCode {
         workspace_root,
         "ranel-kernel",
         "x86_64-unknown-none",
-        false,
+        true,
         opts.verbose,
     ) {
         return code;
@@ -758,52 +865,78 @@ fn main() -> ExitCode {
     let kernel_path = workspace_root
         .join("target")
         .join("x86_64-unknown-none")
-        .join("debug")
+        .join("release")
         .join("ranel-kernel");
 
-    let bios_img = workspace_root.join("target").join("ranel-bios.img");
-    if opts.verbose {
-        println!(
-            "[ranel] creating boot image with guest {} (timeout={}ms, ram={}KiB, mounts={}, stdin={}B)...",
-            guest_path.display(),
-            opts.timeout_ms,
-            opts.ram_limit_bytes / 1024,
-            host_mounts.len(),
-            stdin_bytes.len()
-        );
-    }
-    let mut builder = bootloader::DiskImageBuilder::new(kernel_path);
-    builder.set_file_contents("ramdisk".to_string(), payload);
-    builder
-        .create_bios_image(&bios_img)
-        .expect("failed to create BIOS disk image");
+    let base_img = ensure_base_bios_image(workspace_root, &kernel_path, opts.verbose);
+    let payload_path = workspace_root
+        .join("target")
+        .join(format!("ranel-payload-{}.rnl2", std::process::id()));
+    fs::write(&payload_path, &payload).expect("failed to write fw_cfg payload");
 
-    let qemu = find_qemu().unwrap_or_else(|| {
-        eprintln!("[ranel] qemu-system-x86_64 not found in PATH or Program Files");
-        std::process::exit(1);
-    });
-
+    let (accel_name, cpu_model) = probe_and_select_accel(workspace_root, &qemu, opts.accel, opts.verbose);
     let vm_ram_mib = ((opts.ram_limit_bytes / (1024 * 1024)) + 64).max(128);
     if opts.verbose {
-        println!("[ranel] booting kernel in QEMU...");
+        println!(
+            "[ranel] booting kernel in QEMU (accel={}, cpus={}, snapshot={}, payload={}B)...",
+            accel_name,
+            opts.cpus,
+            opts.use_snapshot,
+            payload.len()
+        );
     }
 
+    let mut qemu_args = vec![
+        String::from("-accel"),
+        accel_name,
+        String::from("-cpu"),
+        cpu_model,
+        String::from("-smp"),
+        opts.cpus.to_string(),
+        String::from("-m"),
+        format!("{}M", vm_ram_mib),
+        String::from("-no-user-config"),
+        String::from("-boot"),
+        String::from("menu=off"),
+    ];
+
+    if opts.use_snapshot {
+        let qcow2 = workspace_root.join("target").join("ranel-prewarm.qcow2");
+        if !qcow2.is_file() {
+            let _ = fs::remove_file(&payload_path);
+            eprintln!(
+                "[ranel] pre-warmed snapshot not found: {} (run `ranel snapshot` first)",
+                qcow2.display()
+            );
+            return ExitCode::FAILURE;
+        }
+        qemu_args.extend([
+            String::from("-drive"),
+            format!("format=qcow2,file={}", qcow2.display()),
+            String::from("-loadvm"),
+            String::from("prewarm"),
+        ]);
+    } else {
+        qemu_args.extend([
+            String::from("-drive"),
+            format!("format=raw,snapshot=on,file={}", base_img.display()),
+        ]);
+    }
+
+    qemu_args.extend([
+        String::from("-fw_cfg"),
+        format!("name=opt/ranel.payload,file={}", payload_path.display()),
+        String::from("-serial"),
+        String::from("stdio"),
+        String::from("-display"),
+        String::from("none"),
+        String::from("-no-reboot"),
+        String::from("-device"),
+        String::from("isa-debug-exit,iobase=0xf4,iosize=0x04"),
+    ]);
+
     let mut child = Command::new(&qemu)
-        .args([
-            "-cpu",
-            "max",
-            "-m",
-            &format!("{}M", vm_ram_mib),
-            "-drive",
-            &format!("format=raw,file={}", bios_img.display()),
-            "-serial",
-            "stdio",
-            "-display",
-            "none",
-            "-no-reboot",
-            "-device",
-            "isa-debug-exit,iobase=0xf4,iosize=0x04",
-        ])
+        .args(&qemu_args)
         .stdout(Stdio::piped())
         .spawn()
         .expect("failed to launch qemu-system-x86_64");
@@ -922,6 +1055,7 @@ fn main() -> ExitCode {
     }
 
     let qemu_status = child.wait().expect("failed waiting for QEMU");
+    let _ = fs::remove_file(&payload_path);
     if let (Some(ref target_path), Some(ref json_str)) = (&opts.audit_json, &audit_json_line) {
         if target_path == Path::new("-") {
             println!("[ranel] audit: {}", json_str);
@@ -988,4 +1122,261 @@ fn find_qemu() -> Option<PathBuf> {
         return Some(default_win.to_path_buf());
     }
     None
+}
+
+fn find_qemu_img(qemu: &Path) -> Option<PathBuf> {
+    if let Some(parent) = qemu.parent() {
+        let sibling = parent.join(if cfg!(windows) {
+            "qemu-img.exe"
+        } else {
+            "qemu-img"
+        });
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    if let Ok(status) = Command::new("qemu-img").arg("--version").output() {
+        if status.status.success() {
+            return Some(PathBuf::from("qemu-img"));
+        }
+    }
+    None
+}
+
+fn kernel_stamp(kernel_path: &Path) -> String {
+    let meta = fs::metadata(kernel_path).expect("failed to stat ranel-kernel");
+    let len = meta.len();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}:{}", len, mtime)
+}
+
+fn ensure_base_bios_image(workspace_root: &Path, kernel_path: &Path, verbose: bool) -> PathBuf {
+    let base_img = workspace_root.join("target").join("ranel-bios-base.img");
+    let stamp_path = workspace_root.join("target").join("ranel-bios-base.stamp");
+    let current_stamp = kernel_stamp(kernel_path);
+
+    if base_img.is_file() {
+        if let Ok(saved) = fs::read_to_string(&stamp_path) {
+            if saved.trim() == current_stamp {
+                return base_img;
+            }
+        }
+    }
+
+    if verbose {
+        println!("[ranel] building cached base BIOS image...");
+    }
+    let builder = bootloader::DiskImageBuilder::new(kernel_path.to_path_buf());
+    builder
+        .create_bios_image(&base_img)
+        .expect("failed to create base BIOS disk image");
+    let _ = fs::write(&stamp_path, current_stamp);
+    base_img
+}
+
+fn test_hw_accel(qemu: &Path, accel: &str) -> bool {
+    let mut child = match Command::new(qemu)
+        .args(["-accel", accel, "-M", "none", "-display", "none", "-S"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    match child.try_wait() {
+        Ok(None) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            true
+        }
+        _ => false,
+    }
+}
+
+fn probe_and_select_accel(
+    workspace_root: &Path,
+    qemu: &Path,
+    requested: AccelArg,
+    verbose: bool,
+) -> (String, String) {
+    let chosen = match requested {
+        AccelArg::Auto => {
+            let cache_path = workspace_root.join("target").join("ranel-accel-cache.txt");
+            if let Ok(cached) = fs::read_to_string(&cache_path) {
+                let c = cached.trim();
+                if matches!(c, "whpx" | "kvm" | "hvf" | "tcg") {
+                    c.to_string()
+                } else {
+                    String::from("tcg")
+                }
+            } else {
+                let candidate = if cfg!(target_os = "windows") {
+                    "whpx"
+                } else if cfg!(target_os = "linux") {
+                    "kvm"
+                } else if cfg!(target_os = "macos") {
+                    "hvf"
+                } else {
+                    "tcg"
+                };
+                let ok = candidate != "tcg" && test_hw_accel(qemu, candidate);
+                let result = if ok { candidate } else { "tcg" };
+                let _ = fs::write(&cache_path, result);
+                if verbose {
+                    println!("[ranel] probed hardware accelerator -> {}", result);
+                }
+                result.to_string()
+            }
+        }
+        other => other.as_str().to_string(),
+    };
+
+    let cpu_model = if chosen == "tcg" {
+        String::from("qemu64,+smep,+smap,+x2apic")
+    } else {
+        String::from("max")
+    };
+    (chosen, cpu_model)
+}
+
+fn create_prewarm_snapshot(workspace_root: &Path, qemu: &Path, opts: &CliOptions) -> ExitCode {
+    if let Err(code) = build_target(
+        workspace_root,
+        "ranel-kernel",
+        "x86_64-unknown-none",
+        true,
+        opts.verbose,
+    ) {
+        return code;
+    }
+    let kernel_path = workspace_root
+        .join("target")
+        .join("x86_64-unknown-none")
+        .join("release")
+        .join("ranel-kernel");
+    let base_img = ensure_base_bios_image(workspace_root, &kernel_path, opts.verbose);
+
+    let qemu_img = match find_qemu_img(qemu) {
+        Some(p) => p,
+        None => {
+            eprintln!("[ranel] qemu-img not found");
+            return ExitCode::FAILURE;
+        }
+    };
+    let qcow2 = workspace_root.join("target").join("ranel-prewarm.qcow2");
+    let status = Command::new(&qemu_img)
+        .args([
+            "convert",
+            "-f",
+            "raw",
+            "-O",
+            "qcow2",
+            &base_img.display().to_string(),
+            &qcow2.display().to_string(),
+        ])
+        .status()
+        .expect("failed to invoke qemu-img");
+    if !status.success() {
+        eprintln!("[ranel] qemu-img convert failed");
+        return ExitCode::FAILURE;
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("failed to bind ephemeral port");
+    let qmp_port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let (accel_name, cpu_model) =
+        probe_and_select_accel(workspace_root, qemu, opts.accel, opts.verbose);
+    let vm_ram_mib = ((opts.ram_limit_bytes / (1024 * 1024)) + 64).max(128);
+
+    let mut child = Command::new(qemu)
+        .args([
+            "-accel",
+            &accel_name,
+            "-cpu",
+            &cpu_model,
+            "-smp",
+            &opts.cpus.to_string(),
+            "-m",
+            &format!("{}M", vm_ram_mib),
+            "-no-user-config",
+            "-boot",
+            "menu=off",
+            "-drive",
+            &format!("format=qcow2,file={}", qcow2.display()),
+            "-fw_cfg",
+            "name=opt/ranel.snapshot-mode,string=1",
+            "-serial",
+            "stdio",
+            "-display",
+            "none",
+            "-no-reboot",
+            "-qmp",
+            &format!("tcp:127.0.0.1:{},server,nowait", qmp_port),
+            "-device",
+            "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("failed to launch QEMU for snapshot");
+
+    let stdout = child.stdout.take().expect("QEMU stdout not piped");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let mut ready = false;
+    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+        if opts.verbose {
+            print!("{}", line);
+        }
+        if line.contains("[ranel] SNAPSHOT-READY") {
+            ready = true;
+            break;
+        }
+        line.clear();
+    }
+
+    if !ready {
+        let _ = child.kill();
+        let _ = child.wait();
+        eprintln!("[ranel] kernel did not reach SNAPSHOT-READY");
+        return ExitCode::FAILURE;
+    }
+
+    let mut qmp = match TcpStream::connect(("127.0.0.1", qmp_port)) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            eprintln!("[ranel] failed to connect QMP: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut qmp_reader = BufReader::new(qmp.try_clone().unwrap());
+    let mut qmp_line = String::new();
+    let _ = qmp_reader.read_line(&mut qmp_line); // greeting
+    let _ = qmp.write_all(b"{\"execute\":\"qmp_capabilities\"}\r\n");
+    qmp_line.clear();
+    let _ = qmp_reader.read_line(&mut qmp_line);
+
+    let _ = qmp.write_all(
+        b"{\"execute\":\"human-monitor-command\",\"arguments\":{\"command-line\":\"savevm prewarm\"}}\r\n",
+    );
+    qmp_line.clear();
+    let _ = qmp_reader.read_line(&mut qmp_line);
+
+    let _ = qmp.write_all(b"{\"execute\":\"quit\"}\r\n");
+    let _ = child.wait();
+
+    println!(
+        "[ranel] pre-warmed snapshot 'prewarm' saved to {}",
+        qcow2.display()
+    );
+    ExitCode::SUCCESS
 }
