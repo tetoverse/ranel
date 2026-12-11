@@ -1,5 +1,6 @@
 use alloc::vec;
 use core::arch::global_asm;
+use core::sync::atomic::{AtomicU32, Ordering};
 use x86_64::registers::model_specific::{Efer, EferFlags, LStar, Msr, SFMask, Star};
 use x86_64::registers::rflags::RFlags;
 use x86_64::VirtAddr;
@@ -16,7 +17,9 @@ const SYS_READ: u64 = 0;
 const SYS_WRITE: u64 = 1;
 const SYS_OPEN: u64 = 2;
 const SYS_CLOSE: u64 = 3;
+const SYS_STAT: u64 = 4;
 const SYS_FSTAT: u64 = 5;
+const SYS_LSTAT: u64 = 6;
 const SYS_POLL: u64 = 7;
 const SYS_LSEEK: u64 = 8;
 const SYS_MMAP: u64 = 9;
@@ -31,10 +34,12 @@ const SYS_PREAD64: u64 = 17;
 const SYS_PWRITE64: u64 = 18;
 const SYS_READV: u64 = 19;
 const SYS_WRITEV: u64 = 20;
+const SYS_ACCESS: u64 = 21;
 const SYS_PIPE: u64 = 22;
 const SYS_DUP: u64 = 32;
 const SYS_DUP2: u64 = 33;
 const SYS_GETPID: u64 = 39;
+const SYS_SENDFILE: u64 = 40;
 const SYS_EXIT: u64 = 60;
 const SYS_KILL: u64 = 62;
 const SYS_UNAME: u64 = 63;
@@ -48,15 +53,23 @@ const SYS_MKDIR: u64 = 83;
 const SYS_RMDIR: u64 = 84;
 const SYS_UNLINK: u64 = 87;
 const SYS_READLINK: u64 = 89;
+const SYS_UMASK: u64 = 95;
+const SYS_GETTIMEOFDAY: u64 = 96;
+const SYS_GETRLIMIT: u64 = 97;
 const SYS_GETUID: u64 = 102;
 const SYS_GETGID: u64 = 104;
 const SYS_GETEUID: u64 = 107;
 const SYS_GETEGID: u64 = 108;
+const SYS_GETPPID: u64 = 110;
+const SYS_GETPGRP: u64 = 111;
+const SYS_GETPGID: u64 = 121;
+const SYS_GETSID: u64 = 124;
 const SYS_SIGALTSTACK: u64 = 131;
 const SYS_STATFS: u64 = 137;
 const SYS_FSTATFS: u64 = 138;
 const SYS_ARCH_PRCTL: u64 = 158;
 const SYS_GETTID: u64 = 186;
+const SYS_TIME: u64 = 201;
 const SYS_SCHED_GETAFFINITY: u64 = 204;
 const SYS_GETDENTS64: u64 = 217;
 const SYS_SET_TID_ADDRESS: u64 = 218;
@@ -71,6 +84,7 @@ const SYS_NEWFSTATAT: u64 = 262;
 const SYS_UNLINKAT: u64 = 263;
 const SYS_RENAMEAT: u64 = 264;
 const SYS_READLINKAT: u64 = 267;
+const SYS_FACCESSAT: u64 = 269;
 const SYS_PPOLL: u64 = 271;
 const SYS_EPOLL_PWAIT: u64 = 281;
 const SYS_EVENTFD: u64 = 284;
@@ -78,6 +92,7 @@ const SYS_EVENTFD2: u64 = 290;
 const SYS_EPOLL_CREATE1: u64 = 291;
 const SYS_DUP3: u64 = 292;
 const SYS_PIPE2: u64 = 293;
+const SYS_PRLIMIT64: u64 = 302;
 const SYS_RENAMEAT2: u64 = 316;
 const SYS_GETRANDOM: u64 = 318;
 const SYS_STATX: u64 = 332;
@@ -95,6 +110,7 @@ const F_SETFL: u64 = 4;
 const F_DUPFD_CLOEXEC: u64 = 1030;
 
 const ESRCH: i64 = -3;
+const EACCES: i64 = -13;
 const EINVAL: i64 = -22;
 const ENOTTY: i64 = -25;
 const ENOSYS: i64 = -38;
@@ -142,6 +158,22 @@ struct TimeSpec {
     tv_sec: i64,
     tv_nsec: i64,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TimeVal {
+    tv_sec: i64,
+    tv_usec: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RLimit64 {
+    rlim_cur: u64,
+    rlim_max: u64,
+}
+
+static PROCESS_UMASK: AtomicU32 = AtomicU32::new(0o022);
 
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
@@ -309,6 +341,91 @@ fn handle_epoll_wait(epfd: u64, events_ptr: u64, maxevents: u64) -> i64 {
     ready.len() as i64
 }
 
+fn handle_access(dirfd: i32, path_ptr: u64, mode: u64) -> i64 {
+    let path = match read_user_cstr(path_ptr, 512) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if let Err(e) = crate::vfs::stat_path_at(dirfd, &path) {
+        return e;
+    }
+    if (mode & 2) != 0 && !crate::hardening::allows_fs_write() {
+        return EACCES;
+    }
+    0
+}
+
+fn handle_sendfile(out_fd: u64, in_fd: u64, offset_ptr: u64, count: u64) -> i64 {
+    if count == 0 {
+        return 0;
+    }
+    let mut off = if offset_ptr != 0 {
+        match read_user_val::<i64>(offset_ptr) {
+            Ok(v) if v >= 0 => Some(v as usize),
+            Ok(_) => return EINVAL,
+            Err(e) => return e,
+        }
+    } else {
+        None
+    };
+
+    let mut remaining = count.min(1024 * 1024) as usize;
+    let mut total: i64 = 0;
+    let mut kbuf = [0u8; 4096];
+
+    while remaining > 0 {
+        let chunk = remaining.min(kbuf.len());
+        let n = match off {
+            Some(pos) => crate::vfs::pread(in_fd, pos, &mut kbuf[..chunk]),
+            None => crate::vfs::read(in_fd, &mut kbuf[..chunk]),
+        };
+        if n < 0 {
+            return if total > 0 { total } else { n };
+        }
+        if n == 0 {
+            break;
+        }
+        let w = crate::vfs::write(out_fd, &kbuf[..n as usize]);
+        if w < 0 {
+            return if total > 0 { total } else { w };
+        }
+        if let Some(ref mut pos) = off {
+            *pos += w as usize;
+        }
+        total += w;
+        remaining -= w as usize;
+        if (w as usize) < (n as usize) {
+            break;
+        }
+    }
+
+    if let (Some(pos), true) = (off, offset_ptr != 0) {
+        if let Err(e) = write_user_val(offset_ptr, &(pos as i64)) {
+            return e;
+        }
+    }
+    total
+}
+
+fn write_rlimit(resource: u64, dst_ptr: u64) -> i64 {
+    if dst_ptr == 0 {
+        return EINVAL;
+    }
+    let (cur, max) = match resource {
+        3 => (256 * 1024, 256 * 1024),   // RLIMIT_STACK
+        7 => (1024, 1024),               // RLIMIT_NOFILE
+        _ => (16 * 1024 * 1024, 16 * 1024 * 1024),
+    };
+    let lim = RLimit64 {
+        rlim_cur: cur,
+        rlim_max: max,
+    };
+    match write_user_val(dst_ptr, &lim) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
 #[no_mangle]
 extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
     let num = frame.rax;
@@ -390,6 +507,13 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
             Err(e) => e,
         },
         SYS_CLOSE => crate::vfs::close(arg1),
+        SYS_STAT | SYS_LSTAT => match read_user_cstr(arg1, 512) {
+            Ok(path) => match crate::vfs::stat_path_at(AT_FDCWD, &path) {
+                Ok((mode, size)) => write_stat_buf(arg2, mode, size),
+                Err(e) => e,
+            },
+            Err(e) => e,
+        },
         SYS_FSTAT => match crate::vfs::stat_fd(arg1) {
             Ok((mode, size)) => write_stat_buf(arg2, mode, size),
             Err(e) => e,
@@ -512,6 +636,7 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
                 }
             }
         }
+        SYS_ACCESS => handle_access(AT_FDCWD, arg1, arg2),
         SYS_PIPE | SYS_PIPE2 => match crate::vfs::pipe2() {
             Ok((r_fd, w_fd)) => {
                 let pair = [r_fd as i32, w_fd as i32];
@@ -525,7 +650,9 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         SYS_DUP => crate::vfs::dup(arg1),
         SYS_DUP2 => crate::vfs::dup2(arg1, arg2, false),
         SYS_DUP3 => crate::vfs::dup2(arg1, arg2, true),
-        SYS_GETPID | SYS_GETTID | SYS_SET_TID_ADDRESS => 1,
+        SYS_GETPID | SYS_GETTID | SYS_SET_TID_ADDRESS | SYS_GETPPID | SYS_GETPGRP
+        | SYS_GETPGID | SYS_GETSID => 1,
+        SYS_SENDFILE => handle_sendfile(arg1, arg2, arg3, arg4),
         SYS_UNAME => {
             let mut buf = [0u8; 390];
             write_utsname_field(&mut buf, 0, b"Linux");
@@ -592,6 +719,23 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
             Err(e) => e,
         },
         SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID => 0,
+        SYS_UMASK => PROCESS_UMASK.swap((arg1 as u32) & 0o777, Ordering::Relaxed) as i64,
+        SYS_GETTIMEOFDAY => {
+            if arg1 != 0 {
+                let ms = crate::sandbox::clock_ms();
+                let tv = TimeVal {
+                    tv_sec: (ms / 1000) as i64,
+                    tv_usec: ((ms % 1000) * 1000) as i64,
+                };
+                match write_user_val(arg1, &tv) {
+                    Ok(()) => 0,
+                    Err(e) => e,
+                }
+            } else {
+                0
+            }
+        }
+        SYS_GETRLIMIT => write_rlimit(arg1, arg2),
         SYS_STATFS => match read_user_cstr(arg1, 512) {
             Ok(_) => write_statfs_buf(arg2),
             Err(e) => e,
@@ -626,6 +770,17 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
                     Ok(()) => 8,
                     Err(e) => e,
                 }
+            }
+        }
+        SYS_TIME => {
+            let sec = (crate::sandbox::clock_ms() / 1000) as i64;
+            if arg1 != 0 {
+                match write_user_val(arg1, &sec) {
+                    Ok(()) => sec,
+                    Err(e) => e,
+                }
+            } else {
+                sec
             }
         }
         SYS_GETDENTS64 => {
@@ -713,6 +868,16 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
             Ok(_) => EINVAL,
             Err(e) => e,
         },
+        SYS_FACCESSAT => handle_access(arg1 as i32, arg2, arg3),
+        SYS_PRLIMIT64 => {
+            if arg1 != 0 && arg1 != 1 {
+                ESRCH
+            } else if arg4 != 0 {
+                write_rlimit(arg2, arg4)
+            } else {
+                0
+            }
+        }
         SYS_GETRANDOM => {
             let len = arg2.min(4096) as usize;
             let mut kbuf = vec![0u8; len];
