@@ -1,4 +1,5 @@
 use alloc::string::String;
+use alloc::vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use x86_64::registers::model_specific::Msr;
 use x86_64::structures::paging::{
@@ -6,9 +7,10 @@ use x86_64::structures::paging::{
 };
 use x86_64::VirtAddr;
 
-use crate::qemu::{exit_qemu, QemuExitCode};
+use crate::qemu::QemuExitCode;
 use crate::serial_println;
-use crate::syscall::{SyscallFrame, USER_ADDR_MAX, USER_ADDR_MIN};
+use crate::syscall::SyscallFrame;
+use crate::usercopy::{copy_from_user, copy_to_user, read_user_cstr, read_user_val, write_user_val};
 use crate::usermode::{USER_STACK_SIZE, USER_STACK_TOP};
 
 pub const WIN32_SYSCALL_BASE: u64 = 0x10000;
@@ -200,42 +202,9 @@ pub fn setup_runtime(
     Ok(3)
 }
 
-fn valid_user_range(ptr: u64, len: u64) -> bool {
-    if len == 0 {
-        return true;
-    }
-    let Some(end) = ptr.checked_add(len) else {
-        return false;
-    };
-    ptr >= USER_ADDR_MIN && end <= USER_ADDR_MAX
-}
-
-fn read_user_cstr(ptr: u64, max_len: usize) -> Option<String> {
-    if !(USER_ADDR_MIN..USER_ADDR_MAX).contains(&ptr) {
-        return None;
-    }
-    let mut bytes = alloc::vec::Vec::new();
-    for i in 0..max_len {
-        let addr = ptr.checked_add(i as u64)?;
-        if addr >= USER_ADDR_MAX {
-            return None;
-        }
-        let b = unsafe { *(addr as *const u8) };
-        if b == 0 {
-            return String::from_utf8(bytes).ok();
-        }
-        bytes.push(b);
-    }
-    None
-}
-
 fn stack_arg(rsp: u64, idx: u64) -> u64 {
     let addr = rsp.saturating_add(0x28 + idx * 8);
-    if valid_user_range(addr, 8) {
-        unsafe { *(addr as *const u64) }
-    } else {
-        0
-    }
+    read_user_val::<u64>(addr).unwrap_or(0)
 }
 
 fn normalize_win_path(raw: &str) -> String {
@@ -270,6 +239,7 @@ fn win_prot_to_linux(fl_protect: u64) -> u64 {
 
 pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
     let id = (frame.rax - WIN32_SYSCALL_BASE) as u32;
+    crate::audit::record_syscall(frame.rax);
     let arg1 = frame.r10;
     let arg2 = frame.rdx;
     let arg3 = frame.r8;
@@ -287,9 +257,9 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
                 crate::sandbox::guest_used_kib()
             );
             if code == 0 {
-                exit_qemu(QemuExitCode::Success);
+                crate::audit::emit_and_exit("ok", 0, None, QemuExitCode::Success);
             } else {
-                exit_qemu(QemuExitCode::GuestFailed);
+                crate::audit::emit_and_exit("guest_error", code, None, QemuExitCode::GuestFailed);
             }
         }
         // GetStdHandle
@@ -305,20 +275,20 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
                 LAST_ERROR.store(6, Ordering::Relaxed);
                 return 0;
             };
-            let len = (arg3 as u32) as u64;
-            let capped = len.min(65536);
-            if !valid_user_range(arg2, capped) {
+            let len = ((arg3 as u32) as u64).min(65536) as usize;
+            let mut buf = vec![0u8; len];
+            if copy_from_user(&mut buf, arg2).is_err() {
                 LAST_ERROR.store(87, Ordering::Relaxed);
                 return 0;
             }
-            let src = unsafe { core::slice::from_raw_parts(arg2 as *const u8, capped as usize) };
-            let n = crate::vfs::write(fd, src);
+            let n = crate::vfs::write(fd, &buf);
             if n < 0 {
                 LAST_ERROR.store(5, Ordering::Relaxed);
                 return 0;
             }
-            if arg4 != 0 && valid_user_range(arg4, 4) {
-                unsafe { *(arg4 as *mut u32) = n as u32 };
+            if arg4 != 0 && write_user_val(arg4, &(n as u32)).is_err() {
+                LAST_ERROR.store(87, Ordering::Relaxed);
+                return 0;
             }
             1
         }
@@ -328,27 +298,26 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
                 LAST_ERROR.store(6, Ordering::Relaxed);
                 return 0;
             };
-            let len = (arg3 as u32) as u64;
-            let capped = len.min(65536);
-            if !valid_user_range(arg2, capped) {
-                LAST_ERROR.store(87, Ordering::Relaxed);
-                return 0;
-            }
-            let dst =
-                unsafe { core::slice::from_raw_parts_mut(arg2 as *mut u8, capped as usize) };
-            let n = crate::vfs::read(fd, dst);
+            let len = ((arg3 as u32) as u64).min(65536) as usize;
+            let mut buf = vec![0u8; len];
+            let n = crate::vfs::read(fd, &mut buf);
             if n < 0 {
                 LAST_ERROR.store(5, Ordering::Relaxed);
                 return 0;
             }
-            if arg4 != 0 && valid_user_range(arg4, 4) {
-                unsafe { *(arg4 as *mut u32) = n as u32 };
+            if copy_to_user(arg2, &buf[..n as usize]).is_err() {
+                LAST_ERROR.store(87, Ordering::Relaxed);
+                return 0;
+            }
+            if arg4 != 0 && write_user_val(arg4, &(n as u32)).is_err() {
+                LAST_ERROR.store(87, Ordering::Relaxed);
+                return 0;
             }
             1
         }
         // CreateFileA
         5 => {
-            let Some(raw_path) = read_user_cstr(arg1, 512) else {
+            let Ok(raw_path) = read_user_cstr(arg1, 512) else {
                 LAST_ERROR.store(87, Ordering::Relaxed);
                 return INVALID_HANDLE_VALUE;
             };
@@ -396,7 +365,7 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
         }
         // DeleteFileA
         7 => {
-            let Some(raw_path) = read_user_cstr(arg1, 512) else {
+            let Ok(raw_path) = read_user_cstr(arg1, 512) else {
                 LAST_ERROR.store(87, Ordering::Relaxed);
                 return 0;
             };
@@ -413,13 +382,13 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
             let Some(fd) = win32_handle_to_fd(arg1) else {
                 return 0;
             };
-            if !valid_user_range(arg2, 8) {
-                return 0;
-            }
             match crate::vfs::stat_fd(fd) {
                 Ok((_, size)) => {
-                    unsafe { *(arg2 as *mut i64) = size as i64 };
-                    1
+                    if write_user_val(arg2, &(size as i64)).is_ok() {
+                        1
+                    } else {
+                        0
+                    }
                 }
                 Err(_) => 0,
             }
@@ -433,8 +402,8 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
             if new_pos < 0 {
                 return 0;
             }
-            if arg3 != 0 && valid_user_range(arg3, 8) {
-                unsafe { *(arg3 as *mut i64) = new_pos };
+            if arg3 != 0 && write_user_val(arg3, &new_pos).is_err() {
+                return 0;
             }
             1
         }
@@ -485,20 +454,20 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
         }
         // QueryPerformanceCounter
         20 => {
-            if !valid_user_range(arg1, 8) {
-                return 0;
+            let ticks = crate::sandbox::clock_ms().saturating_mul(1000) as i64;
+            if write_user_val(arg1, &ticks).is_ok() {
+                1
+            } else {
+                0
             }
-            let ticks = crate::sandbox::clock_ms().saturating_mul(1000);
-            unsafe { *(arg1 as *mut i64) = ticks as i64 };
-            1
         }
         // QueryPerformanceFrequency
         21 => {
-            if !valid_user_range(arg1, 8) {
-                return 0;
+            if write_user_val(arg1, &1_000_000i64).is_ok() {
+                1
+            } else {
+                0
             }
-            unsafe { *(arg1 as *mut i64) = 1_000_000 };
-            1
         }
         // GetModuleHandleA
         22 => {
@@ -510,7 +479,7 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
         }
         // GetProcAddress
         23 => {
-            let Some(name) = read_user_cstr(arg2, 256) else {
+            let Ok(name) = read_user_cstr(arg2, 256) else {
                 return 0;
             };
             let func_id = resolve_import("kernel32.dll", &name);
@@ -522,11 +491,8 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
         }
         // GetSystemTimeAsFileTime
         25 => {
-            if !valid_user_range(arg1, 8) {
-                return 0;
-            }
             let ft = crate::sandbox::clock_ms().saturating_mul(10_000) + 116_444_736_000_000_000;
-            unsafe { *(arg1 as *mut u64) = ft };
+            let _ = write_user_val(arg1, &ft);
             0
         }
         // IsDebuggerPresent
@@ -535,8 +501,8 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
         27 => {
             let prot = win_prot_to_linux(arg3);
             if crate::sandbox::sys_mprotect(arg1, arg2, prot) == 0 {
-                if arg4 != 0 && valid_user_range(arg4, 4) {
-                    unsafe { *(arg4 as *mut u32) = 0x04 };
+                if arg4 != 0 && write_user_val(arg4, &0x04u32).is_err() {
+                    return 0;
                 }
                 1
             } else {
@@ -544,6 +510,7 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
             }
         }
         _ => {
+            crate::audit::record_blocked();
             serial_println!("[ranel] blocked unsupported Win32 import (id={})", id);
             0
         }
