@@ -318,7 +318,11 @@ pub fn init_runtime(
     }
 
     let aligned_elf_end = (elf_max_vaddr.saturating_add(4095)) & !4095;
-    let brk_base = GUEST_BRK_MIN_BASE.max(aligned_elf_end);
+    let brk_base = if aligned_elf_end >= GUEST_BRK_MAX_LIMIT {
+        GUEST_BRK_MIN_BASE
+    } else {
+        GUEST_BRK_MIN_BASE.max(aligned_elf_end)
+    };
 
     *RUNTIME.lock() = Some(SandboxRuntime {
         ram_limit_bytes,
