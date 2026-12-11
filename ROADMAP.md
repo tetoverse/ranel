@@ -1,6 +1,25 @@
 # ranel Engineering Roadmap
 
-This document tracks the technical architecture and milestone plan for `ranel` from initial bare-metal bring-up to a production-grade isolated execution engine.
+This document tracks the technical architecture and milestone plan for `ranel` from initial bare-metal bring-up to a full-featured Linux & Windows GUI sandbox, distro runner, and malware-analysis platform.
+
+## Milestone Overview
+
+| Phase | Focus | Status |
+| --- | --- | --- |
+| Phase 0–4 | Bare-metal boot, GDT/IDT, Ring 3, ELF64, PIC/PIT, `tmpfs`, Rust `std` (`musl`) | Completed |
+| Phase 5 | Host I/O (`argv`, `--env`, `--stdin`, `--mount`, `--output`, `--deterministic`) | Completed |
+| Phase 6 | Extended Linux ABI, signals, `epoll`, static BusyBox & embedded `wasmi` | Core Verified (Go deferred to Phase 10) |
+| Phase 7 | Windows Console `.exe` support (PE32+ loader, TEB/PEB, Ring 3 Win32 shim) | Completed |
+| Phase 8 | Security hardening (`SMEP`/`SMAP`, `usercopy`, stack guard, `--policy`, `--no-rwx`, `--audit-json`) | Completed |
+| Phase 9 | Hardware virtualization (`WHPX`/`KVM`/`HVF`), direct boot, x2APIC, SMP, snapshots | Planned |
+| Phase 10 | Preemptive multi-process scheduler, CoW `fork`, `clone`, `futex`, `AF_UNIX`, `shm` | Planned |
+| Phase 11 | Dynamic ELF (`ld-musl`/`glibc`), `vDSO`, PTYs, `procfs`/`sysfs`, Alpine/Arch rootfs | Planned |
+| Phase 12 | Display, `/dev/fb0`, VirtIO-GPU 2D/3D (VirGL/Venus), PS/2 & VirtIO `evdev` input | Planned |
+| Phase 13 | Linux GUI stack (DRM/KMS, Wayland compositor, `XWayland` / X11) | Planned |
+| Phase 14 | Windows GUI subsystem (DLL loader, Registry, `user32`/`gdi32`, DXVK, WoW64) | Planned |
+| Phase 15 | Isolated networking (`--net`), virtual audio (`--audio`), live host shares (`--share-dir`) | Planned |
+| Phase 16 | Malware detonation, behavioral forensics, anti-evasion `--stealth`, time-travel replay | Planned |
+| Phase 17 | Host Desktop Control Center, Rust/Python/TS SDKs, OCI support, single-binary CI/releases | Planned |
 
 ---
 
@@ -95,20 +114,102 @@ Harden the Ring 0 / Ring 3 boundary against malicious guest binaries:
 - [x] **Strict `W^X` Enforcement (`--no-rwx`):** Reject `mmap`/`mprotect` requests combining `PROT_WRITE` and `PROT_EXEC` with `-EACCES`.
 - [x] **Structured Audit Trail (`--audit-json`):** Emit machine-readable JSON telemetry (syscalls invoked/blocked, policy denials, peak mapped RAM, `tmpfs` bytes written, `SMEP`/`SMAP` status, fault address/reason, elapsed time).
 
-## Phase 9: Performance, Hardware Virtualization & Sub-10ms Cold Start
+## Phase 9: Performance, Hardware Virtualization, SMP & Sub-10ms Cold Start
 
-Eliminate software-emulation and boot-image bottlenecks:
+Eliminate software-emulation, legacy-interrupt, and boot-image bottlenecks:
 
 - [ ] **Hardware Acceleration Auto-Detection:** Probe and enable `-accel whpx` (Windows Hypervisor Platform), `-accel kvm` (Linux), and `-accel hvf` (macOS) in `ranel-cli`, falling back cleanly to TCG when nested virtualization is unavailable.
-- [ ] **Direct Kernel Boot:** Replace per-run BIOS/FAT disk image generation with direct QEMU `-kernel` / PVH boot (or a fixed cached base image + separate ramdisk block device) to cut host-side startup overhead to near zero.
-- [ ] **Local APIC / TSC-Deadline Timer:** Replace legacy 8259 PIC + 100 Hz PIT with x2APIC/LAPIC timer for sub-millisecond timeout precision and lower interrupt overhead.
-- [ ] **Pre-Warmed VM Snapshots:** Save initialized kernel state (post-GDT/IDT/heap setup) as a QEMU/microVM snapshot and restore directly into ELF loading for sub-10ms cold-start latency.
+- [ ] **Direct Kernel Boot & Fast Ramdisk Injection:** Replace per-run BIOS/FAT disk image generation with direct QEMU `-kernel` / PVH boot (or a fixed cached base image + separate VirtIO-blk / `fw_cfg` ramdisk) to cut host-side startup overhead to near zero.
+- [ ] **x2APIC / Local APIC & TSC-Deadline Timer:** Replace legacy 8259 PIC + 100 Hz PIT with x2APIC/LAPIC + calibrated TSC-deadline timer for sub-millisecond timeout precision and monotonic wall-clock accuracy.
+- [ ] **Symmetric Multi-Processing (SMP / `--cpus N`):** Parse ACPI MADT tables, bring up Application Processors via INIT-SIPI-SIPI trampoline, initialize per-CPU GDT/TSS/GS kernel-local storage, and enforce interrupt-safe spinlock/lock-free kernel hygiene.
+- [ ] **Pre-Warmed VM Snapshots (`ranel snapshot`):** Save initialized kernel state (post-GDT/IDT/SMP/heap setup) as a QEMU/microVM snapshot and restore directly into guest loading for sub-10ms cold-start latency.
 
-## Phase 10: Concurrency, Opt-In Networking & Distribution
+## Phase 10: Preemptive Multi-Process Scheduler, Threads & IPC
 
-Scale to multi-threaded workloads and zero-setup end-user installation:
+Scale from single-thread execution to full preemptive multi-processing, threads, and GUI-grade IPC:
 
-- [ ] **Multi-Threading & Multi-Process Scheduler:** Implement per-process L4 page tables, `clone` (threads and processes), `futex` (`FUTEX_WAIT`/`FUTEX_WAKE`), `wait4`, `execve`, and preemptive round-robin scheduling on timer ticks.
-- [ ] **Opt-In Isolated Networking (`--net`):** Disabled by default (`--net none`); add VirtIO-net or VirtIO-vsock driver supporting `--net loopback` (in-guest `127.0.0.1` only) and `--net vsock` (controlled host-guest RPC without internet access).
-- [ ] **Single-Binary Distribution:** Embed prebuilt release `ranel-kernel` inside `ranel-cli` via `include_bytes!` so end users download a single `ranel.exe` / `ranel` binary without needing Rust nightly installed.
-- [ ] **Automated CI & Releases:** GitHub Actions matrix running unit tests and the full QEMU integration suite (`std-demo`, timeout, OOM, security faults) on Windows and Linux runners, publishing tagged release binaries.
+- [ ] **Per-Process Address Spaces & CoW `fork`:** Allocate per-process L4 (`CR3`) page tables, reference-counted physical frames, and Copy-on-Write (`CoW`) `#PF` handling for fast `fork`.
+- [ ] **Thread & Process Lifecycle:** Implement `clone` / `clone3`, `vfork`, `execve` / `execveat` (including `#!` shebang resolution), `wait4` / `waitid`, `setsid`, `setpgid`, process groups, sessions, and preemptive round-robin/CFS-style scheduling on timer ticks.
+- [ ] **Synchronization & Event Timers:** Implement `futex` (`FUTEX_WAIT`, `FUTEX_WAKE`, `FUTEX_REQUEUE`, `FUTEX_WAIT_BITSET`), `sched_yield`, `nanosleep` / `clock_nanosleep`, `timerfd_create`/`settime`/`gettime`, and `signalfd4`.
+- [ ] **Unix Domain Sockets & Shared Memory:** Implement `AF_UNIX` (`SOCK_STREAM`, `SOCK_DGRAM`, `SOCK_SEQPACKET`, abstract namespace, `SCM_RIGHTS` fd passing for Wayland/X11), `memfd_create`, `MAP_SHARED` file/memfd mappings, POSIX `/dev/shm`, and SysV `shmget`/`shmat`.
+- [ ] **Verification Targets:**
+  - Unmodified static Go CLI binary (`CGO_ENABLED=0 GOOS=linux GOARCH=amd64`) with full Goroutine + GC runtime.
+  - BusyBox `sh` pipelines and subshells (`sh -c "ls / | grep tmp | wc -l"`).
+  - Multi-threaded Rust `std::thread` + `Condvar` + `mpsc` stress test under `--cpus 2`.
+
+## Phase 11: Dynamic Linking, Virtual Filesystems & Distro Rootfs (Alpine / Arch)
+
+Run unmodified dynamically linked Linux userlands and full distribution root filesystems:
+
+- [ ] **Dynamic ELF64 Loader (`PT_INTERP` & `vDSO`):** Parse `PT_INTERP` to load `/lib/ld-musl-x86_64.so.1` or `/lib64/ld-linux-x86-64.so.2`, populate full `auxv` (`AT_BASE`, `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_ENTRY`, `AT_SYSINFO_EHDR`), and map a minimal kernel `vDSO` page (`clock_gettime`, `gettimeofday`, `getcpu`).
+- [ ] **Pseudo-Filesystems & Interactive PTYs:**
+  - `devtmpfs`: `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`, `/dev/urandom`, `/dev/tty`, `/dev/ptmx` & `/dev/pts/*` (full PTY master/slave + `termios` / `TIOCGWINSZ` line discipline for interactive TUIs like `vim`, `htop`, `tmux`).
+  - `procfs`: `/proc/self/{exe,cmdline,maps,status,fd,stat,auxv}`, `/proc/cpuinfo`, `/proc/meminfo`, `/proc/uptime`, `/proc/mounts`.
+  - `sysfs`: `/sys/devices`, `/sys/class/drm`, `/sys/class/input`, `/sys/devices/system/cpu`.
+- [ ] **Layered Virtual Block Storage (`--rootfs`):** VirtIO-blk PCI driver supporting read-only SquashFS/EROFS base images, writable ext4/FAT32 volumes, and ephemeral Copy-on-Write `overlayfs` (`ranel run --rootfs alpine.img` / `arch.img` with optional `--commit`).
+- [ ] **Verification Targets:** Unmodified dynamic `glibc`/`musl` binaries (`python3`, `node`, `gcc`, `git`), and interactive Alpine & Arch Linux shell sessions inside `ranel`.
+
+## Phase 12: Display, Framebuffer, Input & VirtIO-GPU Hardware Pipeline
+
+Build the kernel graphics and input foundation required for both Linux and Windows GUIs:
+
+- [ ] **Linear Framebuffer (`/dev/fb0`, `kernel/src/fb.rs`):** Expose GOP/VESA + Bochs VBE (`BGA`) dynamic modesetting via `FBIOGET_VSCREENINFO`, `FBIOGET_FSCREENINFO`, `FBIOPUT_VSCREENINFO`, and Ring 3 `mmap`.
+- [ ] **VirtIO-GPU 2D Driver (`kernel/src/virtio_gpu.rs`):** PCI VirtIO transport, 2D scanouts, resource attach/transfer/flush, hardware cursor plane, dynamic window resize, and DMA-BUF memory backing.
+- [ ] **VirtIO-GPU 3D Acceleration (`--gpu 3d`):** VirGL (OpenGL) and Venus (Vulkan) command forwarding from guest Mesa drivers to host GPU via QEMU `virglrenderer`.
+- [ ] **Input Subsystem (`kernel/src/input.rs`):** PS/2 + VirtIO-input (keyboard, relative mouse, absolute tablet pointer, scroll wheel) exposed through Linux `evdev` (`/dev/input/event*`, `EVIOCGBIT`, `EVIOCGABS`, `poll`/`epoll`).
+- [ ] **Host Display & Clipboard Bridges (`--gui`):** Native QEMU SDL/GTK window (`--gui`), remote VNC/SPICE (`--gui vnc:5900`), headless offscreen rendering (`--gui headless`), and opt-in VirtIO-serial clipboard sync.
+
+## Phase 13: Linux GUI Stack (DRM/KMS, Wayland Compositor & X11 / XWayland)
+
+Run full graphical Linux desktop apps, browsers, and window managers inside `ranel`:
+
+- [ ] **Minimal DRM/KMS Subsystem (`/dev/dri/card0`, `/dev/dri/renderD128`):** Implement dumb buffers (`DRM_IOCTL_MODE_CREATE_DUMB`, `DRM_IOCTL_MODE_MAP_DUMB`), CRTC/connector/encoder enumeration, atomic page-flipping with vblank events, and `PRIME`/`dma-buf` fd sharing over `SCM_RIGHTS`.
+- [ ] **Wayland Display Server & Seamless Windowing:** Run a lightweight Ring 3 Wayland compositor (`wl_compositor`, `wl_shm`, `xdg_wm_base`, `wl_seat`, `wl_output`) for full sandboxed desktop sessions, plus optional host-bridged `virtio-wl` / seamless window mode.
+- [ ] **X11 & XWayland Compatibility:** Full `/tmp/.X11-unix/X0` Unix socket transport, `MIT-SHM`, and `XWayland` support for legacy X11 graphical toolkits.
+- [ ] **Verification Targets:**
+  - Direct framebuffer / SDL2 graphical apps and Doom-class software renderers in `--gui` mode.
+  - Native Wayland & GTK/Qt desktop apps (`weston-simple-shm`, `foot`/`alacritty`, `mpv`, `firefox`/`chromium` with `--gpu` and `--net`).
+
+## Phase 14: Windows GUI Subsystem (Win32 `user32`/`gdi32`, DLL Loader, DirectX/OpenGL & WoW64)
+
+Run standalone graphical Windows `.exe` applications, installers, and legacy 32-bit binaries natively inside `ranel`:
+
+- [ ] **Real PE32+ Dynamic DLL Loader (`kernel/src/pe.rs`):** Recursive DLL dependency graph resolution, `LoadLibraryA/W`, `GetProcAddress`, `DllMain` attach/detach lifecycle, TLS callbacks, x64 SEH (`.pdata` / `RtlAddFunctionTable`), and full UTF-16 (`*W`) API support.
+- [ ] **Extended Windows Runtime & In-Memory Registry:** Implement `ntdll.dll` (`NtCreateFile`, `NtAllocateVirtualMemory`, `NtQuerySystemInformation`), `ucrtbase.dll` / `msvcrt.dll`, `advapi32.dll` (ephemeral RAM Registry hives `HKLM`/`HKCU` with snapshot diffing), `shell32.dll`, `ole32.dll`, and `ws2_32.dll` (Winsock).
+- [ ] **Win32 Window Manager & GDI (`user32.dll` + `gdi32.dll` + `dwmapi.dll`):**
+  - Window classes, per-thread message queues (`RegisterClassExW`, `CreateWindowExW`, `ShowWindow`, `GetMessageW`/`PeekMessageW`, `TranslateMessage`, `DispatchMessageW`, `DefWindowProcW`, `MessageBoxA/W`) wired to `ranel`'s display and `evdev` input.
+  - 2D GDI rasterizer (`BeginPaint`/`EndPaint`, `CreateCompatibleDC`, `BitBlt`/`StretchBlt`, `FillRect`, DIB sections, `TextOutW` with embedded bitmap/TrueType font rasterization).
+- [ ] **Hardware 3D & 32-Bit WoW64:**
+  - `opengl32.dll` + `vulkan-1.dll` forwarding to VirtIO-GPU 3D (enabling DXVK for Direct3D 9/11/12 apps and games).
+  - WoW64 32-bit PE (`i386`) loader, 32-bit compatibility GDT code segment (`L=0, D=1`), and 32->64 Win32/syscall thunking for legacy 32-bit `.exe` programs and malware samples.
+- [ ] **Verification Targets:** Interactive Win32 `CreateWindowExW` + GDI guest (`ranel win-gui-demo`), Notepad-class Win32 app, 2D SDL2 Windows game, and standalone Windows GUI installers.
+
+## Phase 15: Isolated Networking, Virtual Audio & Live Host Shares
+
+Add controlled external I/O channels while preserving default-deny isolation:
+
+- [ ] **Opt-In Isolated Networking (`--net`, default `--net none`):** VirtIO-net PCI driver + TCP/IPv4/IPv6 stack (`smoltcp`) + BSD sockets (`socket`, `bind`, `listen`, `accept4`, `connect`, `sendto`/`recvfrom`, `setsockopt`/`getsockopt`, `shutdown`):
+  - `--net loopback`: in-guest `127.0.0.1` / `::1` only.
+  - `--net vsock`: VirtIO-vsock host<->guest RPC without internet access.
+  - `--net nat` / `--net allowlist <domains|cidrs>`: controlled egress with DNS/IP policy rules, bandwidth caps, and `--pcap <file>` packet capture.
+- [ ] **Virtual Audio (`--audio`, disabled by default):** VirtIO-sound / Intel HDA driver exposing Linux `/dev/snd/*` (ALSA/OSS) and Windows `winmm.dll` / WASAPI audio streams.
+- [ ] **Live Host Directory Sharing (`--share-dir`):** VirtIO-fs / 9p passthrough for large workspaces without pre-packing into the ramdisk, enforced under `--policy` RO/RW rules.
+
+## Phase 16: Malware Analysis, Behavioral Forensics & Time-Travel Debugging
+
+Turn `ranel` into a deep security detonation chamber and deterministic reverse-engineering sandbox:
+
+- [ ] **Full Behavioral Trace Engine:** Structured syscall + Win32 API timeline (`--trace trace.jsonl`), in-memory Windows Registry diff, dropped/modified file extractor (`--dump-artifacts <dir>`), and process tree graph.
+- [ ] **Visual Detonation & Auto-Interaction:** Automated headless GUI screenshot timeline (`--screenshots <dir>`), screen video recording (`--record-video out.mp4`), and scripted synthetic mouse/keyboard clicks (`--auto-interact`) to trigger anti-sandbox payloads.
+- [ ] **Anti-Evasion & Stealth Profiles (`--stealth`):** Configurable realistic SMBIOS/CPUID/MAC/username/uptime values and decoy files/registry keys to defeat VM/sandbox detection.
+- [ ] **Memory Forensics & Debugging:** Full guest RAM dump (`--dump-mem`), automatic unpacker/OEP trigger (dump pages on `W -> X` transition or self-modifying code), and GDB remote debugging stub (`--gdb :1234`).
+- [ ] **Deterministic Time-Travel Replay:** Record non-deterministic inputs (timer ticks, input events, network packets, RNG) with periodic VM snapshots to rewind and replay crashes or malware execution deterministically.
+
+## Phase 17: Host Desktop Control Center, SDKs & Production Distribution
+
+Make `ranel` effortless for end users, security researchers, and AI agent pipelines:
+
+- [ ] **Host Desktop Control Center (GUI App):** Native Windows/Linux/macOS application embedding live VM display canvas, real-time CPU/RAM/syscall flamegraph, dropped-file/registry diff inspector, snapshot browser, and one-click sandbox profiles (Malware Detonation, Linux GUI App, Windows `.exe`, AI Code Runner).
+- [ ] **Embeddable SDKs & OCI Support:** Rust (`ranel-sdk`), Python (`pyranel`), and TypeScript/Node packages for driving `ranel` micro-VMs programmatically, plus `ranel run oci://alpine:latest` container image execution.
+- [ ] **Single-Binary Zero-Setup Distribution:** Embed prebuilt release `ranel-kernel` inside `ranel-cli` via `include_bytes!`; distribute via `winget`, `scoop`, `brew`, `cargo-binstall`, and signed GitHub Releases.
+- [ ] **Continuous Verification & Fuzzing:** GitHub Actions Windows + Linux matrix running unit tests, full QEMU regression suite (ELF, PE32+, BusyBox, `wasmi`, headless GUI screenshot verification, SMEP/SMAP/fault tests), and `cargo-fuzz` harnesses for ELF, PE, RNL2, and VFS parsers.
