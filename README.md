@@ -66,10 +66,17 @@ All std + tmpfs checks passed!
 [ranel] result: OK (exit 0) (elapsed 40 ms, ram 712 KiB)
 ```
 
-### Run Any Static Linux x86_64 ELF
+### Run Any Static Linux x86_64 ELF (e.g. BusyBox)
 
 ```bash
-cargo run -- run path\to\binary --ram 16M --timeout 3s
+cargo run -- run path\to\busybox -- sh -c "echo hello from busybox sh; pwd"
+cargo run -- run path\to\busybox --mount notes.txt:/in/notes.txt:ro -- grep ranel /in/notes.txt
+```
+
+### Run the Embedded WebAssembly Runtime (`wasmi`)
+
+```bash
+cargo run -- wasm-demo --policy strict --no-rwx --audit-json -
 ```
 
 ### CLI Reference
@@ -79,6 +86,7 @@ Usage:
 	ranel [demo] [options] [-- <guest-args>...]
 	ranel std-demo [options] [-- <guest-args>...]
 	ranel win-demo [options] [-- <guest-args>...]
+	ranel wasm-demo [options] [-- <guest-args>...]
 	ranel run <path-to-elf-or-exe> [options] [-- <guest-args>...]
 
 Options:
