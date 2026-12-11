@@ -33,7 +33,7 @@ It builds and runs natively on Windows (without WSL) as well as Linux.
 
 ## Current Capabilities
 
-- **Hardware Ring 3 Isolation:** Guest code executes at `CPL=3`. Privileged instructions (`hlt`, port I/O, MSR writes) and invalid memory accesses trap into Ring 0 exception handlers (`#GP`, `#PF`, `#DE`, `#UD`) and terminate the sandbox without crashing the kernel.
+- **Hardware Ring 3 Isolation & Kernel Hardening:** Enables `CR4.SMEP` and `CR4.SMAP` (`-cpu max` in QEMU), routes all Ring 0 <-> Ring 3 memory transfers through SMAP-safe fault-tolerant `usercopy` (`-EFAULT` on unmapped pointers), detects stack-guard overflows, and supports `--policy default|strict|readonly`, `--no-rwx`, and `--audit-json`.
 - **Dual Binary Format Support (Linux ELF64 & Windows PE32+):** Auto-detects `\x7fELF` and `MZ` binaries. Loads static Linux ELF64 (`ET_EXEC` and PIE `ET_DYN`) as well as standalone 64-bit Windows console `.exe` (PE32+) binaries with `.reloc` base relocations, TEB/PEB (`IA32_GS_BASE`), and an in-memory `kernel32.dll` Ring 3 trampoline shim.
 - **Real Rust `std` Guests (`musl`):** Statically linked `x86_64-unknown-linux-musl` binaries compiled directly on Windows via bundled `rust-lld` run inside `ranel` with heap allocation, thread-local storage (`ARCH_SET_FS`), and filesystem I/O.
 - **Hard Resource Limits:**
@@ -89,6 +89,9 @@ Options:
 	--output /guest:host      Export guest file to host path after exit
 	--stdin <file|->          Provide file or piped stdin ('-') as guest stdin
 	--deterministic           Fixed random seed and monotonic clock
+	--policy <mode>           Syscall policy: default, strict, readonly
+	--no-rwx                  Reject simultaneous PROT_WRITE | PROT_EXEC
+	--audit-json <file|->     Emit structured JSON execution audit
 	-v, --verbose             Show bootloader and kernel diagnostic logs
 	-h, --help                Show this help message
 ```
@@ -157,7 +160,8 @@ Unsupported syscalls are logged in `--verbose` mode and return `-ENOSYS` (`-38`)
     ├── std-app/              # Full Rust std + tmpfs musl test binary
     ├── phase5-test/          # argv, env, stdin, mount, output, deterministic test
     ├── phase6-test/          # dirs, file mmap, pipe/dup2, eventfd/epoll, signals test
-    └── win-hello/            # Standalone Windows PE32+ console .exe test guest
+    ├── win-hello/            # Standalone Windows PE32+ console .exe test guest
+    └── phase8-sec/           # SMEP/SMAP, EFAULT, no-rwx, readonly, stack guard tests
 ```
 
 ## Current Limitations
