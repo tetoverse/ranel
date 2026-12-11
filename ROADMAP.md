@@ -12,7 +12,7 @@ This document tracks the technical architecture and milestone plan for `ranel` �
 | Phase 7 | Windows Console `.exe` support (PE32+ loader, TEB/PEB, Ring 3 Win32 shim) | Completed |
 | Phase 8 | Security hardening (`SMEP`/`SMAP`, `usercopy`, stack guard, `--policy`, `--no-rwx`, `--audit-json`) | Completed |
 | Phase 9 | Hardware virtualization (`WHPX`/`KVM`/`HVF`), direct boot, x2APIC, SMP, snapshots | Completed |
-| Phase 10 | Real-world Windows `.exe` engine (`CRT`, `*W`, dynamic stubs, honeypot `ranel inspect`) | Planned |
+| Phase 10 | Real-world Windows `.exe` engine (`CRT`, `*W`, dynamic stubs, honeypot `ranel inspect`) | Completed |
 | Phase 11 | Display, framebuffer (`/dev/fb0`), PS/2 `evdev` input, `--gui` & Win32 GUI (`user32`/`gdi32`) | Planned |
 | Phase 12 | Real PE DLL loader (`LoadLibrary`/`GetProcAddress`, SEH) & 32-bit Windows (`WoW64`) | Planned |
 | Phase 13 | Preemptive multi-process scheduler, threads (`clone`/`futex`/`CreateThread`) & IPC (`AF_UNIX`/`shm`) | Planned |
@@ -124,22 +124,22 @@ Eliminate software-emulation, legacy-interrupt, and boot-image bottlenecks:
 - [x] **Symmetric Multi-Processing (SMP / `--cpus N`):** Parse ACPI MADT tables, bring up Application Processors via a 16->32->64-bit INIT-SIPI-SIPI trampoline (`kernel/src/smp.rs`), enable SSE/SMEP/SMAP/x2APIC per AP, and report online CPU masks via `sched_getaffinity`.
 - [x] **Pre-Warmed VM Snapshots (`ranel snapshot` / `--snapshot`):** Save post-init kernel state via QMP `savevm prewarm` into `target/ranel-prewarm.qcow2` and restore directly with `-loadvm prewarm` + `fw_cfg` payload injection (`~500 ms` total host wall-clock).
 
-## Phase 10: Real-World Windows `.exe` Engine & Behavioral Malware Inspection (`ranel inspect`)
+## Phase 10: Real-World Windows `.exe` Engine & Behavioral Malware Inspection (`ranel inspect`) [Completed]
 
 Turn `ranel` into a practical, zero-risk detonation engine capable of running unmodified third-party Windows `.exe` binaries and catching malicious behavior before it can touch the host:
 
-- [ ] **Full Windows CRT & Unicode (`*W`) API Surface:** Implement `CreateFileW`, `DeleteFileW`, `GetFileAttributesW/ExW`, `FindFirstFileW`/`FindNextFileW`, `GetCommandLineW`, `GetModuleFileNameA/W`, `GetEnvironmentStringsW`, `GetEnvironmentVariableA/W`, `ExpandEnvironmentStringsW`, `GetTempPathW`, `GetSystemDirectoryW`, `GetWindowsDirectoryW`, `GetVersionExW`, `GetSystemInfo`, `GetNativeSystemInfo`, `WideCharToMultiByte`, `MultiByteToWideChar`, `TlsAlloc`/`TlsGetValue`/`TlsSetValue`/`TlsFree`, `FlsAlloc`/`FlsGetValue`/`FlsSetValue`, `InitializeCriticalSection`/`EnterCriticalSection`/`LeaveCriticalSection`/`DeleteCriticalSection`, `EncodePointer`/`DecodePointer`, `SetUnhandledExceptionFilter`, `RtlCaptureContext`, `RtlLookupFunctionEntry`, and `RtlVirtualUnwind`.
-- [ ] **Core `ntdll.dll` & C Runtime (`ucrtbase.dll` / `msvcrt.dll`):** Implement `NtQuerySystemInformation`, `NtQueryInformationProcess`, `NtAllocateVirtualMemory`, `NtProtectVirtualMemory`, `NtCreateFile`, `NtOpenKey`/`NtQueryValueKey`, and standard C runtime imports so unmodified MSVC, MinGW, and Rust `std` `.exe` binaries run without `/NODEFAULTLIB`.
-- [ ] **Smart Dynamic Fallback Stubs (`--allow-unknown-apis`):** Synthesize tracked Ring 3 trampolines for unimplemented DLL exports instead of aborting on load; record `(dll, export, args)` and return heuristic non-crashing defaults so suspicious binaries keep executing and expose downstream payloads.
-- [ ] **In-Memory Honeypot Traps (Zero Host Exposure):**
+- [x] **Full Windows CRT & Unicode (`*W`) API Surface:** Implement `CreateFileW`, `DeleteFileW`, `GetFileAttributesW/ExW`, `FindFirstFileW`/`FindNextFileW`, `GetCommandLineW`, `GetModuleFileNameA/W`, `GetEnvironmentStringsW`, `GetEnvironmentVariableA/W`, `ExpandEnvironmentStringsW`, `GetTempPathW`, `GetSystemDirectoryW`, `GetWindowsDirectoryW`, `GetVersionExW`, `GetSystemInfo`, `GetNativeSystemInfo`, `WideCharToMultiByte`, `MultiByteToWideChar`, `TlsAlloc`/`TlsGetValue`/`TlsSetValue`/`TlsFree`, `FlsAlloc`/`FlsGetValue`/`FlsSetValue`, `InitializeCriticalSection`/`EnterCriticalSection`/`LeaveCriticalSection`/`DeleteCriticalSection`, `EncodePointer`/`DecodePointer`, `SetUnhandledExceptionFilter`, `RtlCaptureContext`, `RtlLookupFunctionEntry`, and `RtlVirtualUnwind`.
+- [x] **Core `ntdll.dll` & C Runtime (`ucrtbase.dll` / `msvcrt.dll`):** Implement `NtQuerySystemInformation`, `NtQueryInformationProcess`, `NtAllocateVirtualMemory`, `NtProtectVirtualMemory`, `NtCreateFile`, `NtOpenKey`/`NtQueryValueKey`, and standard C runtime imports so unmodified MSVC, MinGW, and Rust `std` `.exe` binaries run without `/NODEFAULTLIB`.
+- [x] **Smart Dynamic Fallback Stubs (`--allow-unknown-apis`):** Synthesize tracked Ring 3 trampolines for unimplemented DLL exports instead of aborting on load; record `(dll, export, args)` and return heuristic non-crashing defaults so suspicious binaries keep executing and expose downstream payloads.
+- [x] **In-Memory Honeypot Traps (Zero Host Exposure):**
   - **Virtual Registry Hive (`advapi32.dll`):** RAM-only `HKLM`/`HKCU`/`HKCR` (`RegOpenKeyExA/W`, `RegCreateKeyExA/W`, `RegQueryValueExA/W`, `RegSetValueExA/W`, `RegDeleteValueA/W`, `RegEnumKeyExW`) pre-populated with realistic Windows decoy keys; flag autorun/service persistence (`...\CurrentVersion\Run`, `RunOnce`, `Services`, `Winlogon`, `IFEO`) as `[ALERT: PERSISTENCE]`.
   - **Network Sinkhole Traps (`ws2_32.dll`, `wininet.dll`, `winhttp.dll`, `urlmon.dll`):** Zero host egress; intercept `WSAStartup`, `getaddrinfo`/`gethostbyname`, `connect`, `send`, `InternetOpenA/W`, `InternetOpenUrlA/W`, `HttpOpenRequestA/W`, `WinHttpConnect`, and `URLDownloadToFileA/W` to extract target domains, IPs, ports, URLs, and User-Agents as `[ALERT: NETWORK_C2]` with optional synthetic decoy responses (`--fake-net`).
   - **Process & Injection Traps:** Intercept `CreateProcessA/W`, `ShellExecuteA/W`, `ShellExecuteExW`, `WinExec`, `OpenProcess`, `WriteProcessMemory`, and `CreateRemoteThread` to capture attempted command lines (`powershell.exe -enc ...`, `cmd.exe /c ...`, `schtasks`, `vssadmin`) and injection sequences as `[ALERT: PROCESS_SPAWN]` / `[ALERT: INJECTION]`.
   - **Anti-Analysis & Stealth Decoys (`--stealth`):** Detect `IsDebuggerPresent`, `CheckRemoteDebuggerPresent`, `NtQueryInformationProcess(ProcessDebugPort)`, `Sleep`/`GetTickCount64` stall loops, and `GetUserNameW`/`GetComputerNameW` fingerprinting as `[ALERT: ANTI_ANALYSIS]` while feeding realistic non-sandbox decoy values.
-- [ ] **Behavioral Verdict CLI (`ranel inspect <target.exe> [--report report.json]`):** Compute a structured risk score, list triggered alert categories (Persistence, Network C2, Process Spawn, Injection, RWX Memory, Anti-Analysis, mass-write/ransomware heuristics), extract dropped RAM `tmpfs` artifacts (`--dump-artifacts <dir>`), and print Registry diffs.
-- [ ] **Verification Targets:**
-  - Standard Rust `std` / MSVC Windows `.exe` compiled without `/NODEFAULTLIB`.
-  - Synthetic benign malware-behavior simulator guest (`guests/win-behav-sim`) exercising persistence, C2 URL fetch, PowerShell spawn, RWX allocation, file drops, and anti-debug checks — all caught cleanly with zero host impact.
+- [x] **Behavioral Verdict CLI (`ranel inspect <target.exe> [--report report.json]`):** Compute a structured risk score, list triggered alert categories (Persistence, Network C2, Process Spawn, Injection, RWX Memory, Anti-Analysis, mass-write/ransomware heuristics), extract dropped RAM `tmpfs` artifacts (`--dump-artifacts <dir>`), and print Registry diffs.
+- [x] **Verification Targets:**
+  - Standard Rust `std` / MSVC Windows `.exe` compiled without `/NODEFAULTLIB` (`guests/win-std`, `Verdict: BENIGN`, `exit 0`).
+  - Synthetic benign malware-behavior simulator guest (`guests/win-behav-sim`) exercising persistence, C2 URL fetch, PowerShell spawn, RWX allocation, file drops, and anti-debug checks — caught with `Verdict: MALICIOUS (Risk Score: 100/100)` and zero host impact.
 
 ## Phase 11: Display, Framebuffer, Input, `--gui` & Win32 GUI (`user32` / `gdi32`)
 
