@@ -103,6 +103,7 @@ struct VfsState {
     next_handle_id: u64,
     next_pipe_id: u64,
     total_file_bytes: u64,
+    bytes_written_total: u64,
     ram_limit_bytes: u64,
     stdin_buf: Vec<u8>,
     stdin_offset: usize,
@@ -121,6 +122,7 @@ impl VfsState {
             next_handle_id: 3,
             next_pipe_id: 1,
             total_file_bytes: 0,
+            bytes_written_total: 0,
             ram_limit_bytes: 16 * 1024 * 1024,
             stdin_buf: Vec::new(),
             stdin_offset: 0,
@@ -388,10 +390,15 @@ pub fn init(ram_limit_bytes: u64) {
     vfs.next_handle_id = 3;
     vfs.next_pipe_id = 1;
     vfs.total_file_bytes = 0;
+    vfs.bytes_written_total = 0;
     vfs.ram_limit_bytes = ram_limit_bytes;
     vfs.stdin_buf.clear();
     vfs.stdin_offset = 0;
     vfs.export_paths.clear();
+}
+
+pub fn total_bytes_written() -> u64 {
+    VFS.lock().bytes_written_total
 }
 
 pub fn set_stdin(data: &[u8]) {
@@ -479,6 +486,10 @@ pub fn fchdir(fd: u64) -> i64 {
 }
 
 pub fn mkdir_at(dirfd: i32, raw_path: &str) -> i64 {
+    if !crate::hardening::allows_fs_write() {
+        crate::audit::record_policy_denial();
+        return EROFS;
+    }
     let mut vfs = VFS.lock();
     let path = match vfs.resolve_path(dirfd, raw_path) {
         Ok(p) => p,
@@ -496,6 +507,10 @@ pub fn mkdir_at(dirfd: i32, raw_path: &str) -> i64 {
 }
 
 pub fn rmdir_at(dirfd: i32, raw_path: &str) -> i64 {
+    if !crate::hardening::allows_fs_write() {
+        crate::audit::record_policy_denial();
+        return EROFS;
+    }
     let mut vfs = VFS.lock();
     let path = match vfs.resolve_path(dirfd, raw_path) {
         Ok(p) => p,
@@ -532,6 +547,11 @@ pub fn open_at(dirfd: i32, raw_path: &str, flags: u64) -> i64 {
     let trunc = (flags & O_TRUNC) != 0;
     let append = (flags & O_APPEND) != 0;
     let want_dir = (flags & O_DIRECTORY) != 0;
+
+    if (writable || trunc || create) && !crate::hardening::allows_fs_write() && !vfs.dirs.contains(&path) {
+        crate::audit::record_policy_denial();
+        return EROFS;
+    }
 
     if vfs.dirs.contains(&path) {
         if writable || trunc || create {
@@ -822,6 +842,10 @@ pub fn write(fd: u64, src: &[u8]) -> i64 {
             if !writable {
                 return EBADF;
             }
+            if !crate::hardening::allows_fs_write() {
+                crate::audit::record_policy_denial();
+                return EROFS;
+            }
             let Some(existing) = vfs.files.get(&path) else {
                 return ENOENT;
             };
@@ -846,6 +870,7 @@ pub fn write(fd: u64, src: &[u8]) -> i64 {
             }
             file_mut.data[offset..new_end].copy_from_slice(src);
             vfs.total_file_bytes = vfs.total_file_bytes.saturating_add(growth);
+            vfs.bytes_written_total = vfs.bytes_written_total.saturating_add(src.len() as u64);
             if let Some(h) = vfs.handles.get_mut(&hid) {
                 if let HandleKind::RegularFile { offset: ref mut off, .. } = h.kind {
                     *off = new_end;
@@ -917,6 +942,10 @@ pub fn pread(fd: u64, offset: usize, dst: &mut [u8]) -> i64 {
 }
 
 pub fn pwrite(fd: u64, offset: usize, src: &[u8]) -> i64 {
+    if !crate::hardening::allows_fs_write() {
+        crate::audit::record_policy_denial();
+        return EROFS;
+    }
     let mut vfs = VFS.lock();
     let Some(&hid) = vfs.fds.get(&fd) else {
         return EBADF;
@@ -949,6 +978,7 @@ pub fn pwrite(fd: u64, offset: usize, src: &[u8]) -> i64 {
     }
     file_mut.data[offset..new_end].copy_from_slice(src);
     vfs.total_file_bytes = vfs.total_file_bytes.saturating_add(growth);
+    vfs.bytes_written_total = vfs.bytes_written_total.saturating_add(src.len() as u64);
     src.len() as i64
 }
 
@@ -971,6 +1001,10 @@ pub fn read_file_region(fd: u64, offset: usize, len: usize) -> Result<Vec<u8>, i
 }
 
 pub fn ftruncate(fd: u64, new_len: u64) -> i64 {
+    if !crate::hardening::allows_fs_write() {
+        crate::audit::record_policy_denial();
+        return EROFS;
+    }
     let mut vfs = VFS.lock();
     let Some(&hid) = vfs.fds.get(&fd) else {
         return EBADF;
@@ -1038,6 +1072,10 @@ pub fn unlink_at(dirfd: i32, raw_path: &str, flags: u64) -> i64 {
     if (flags & AT_REMOVEDIR) != 0 {
         return rmdir_at(dirfd, raw_path);
     }
+    if !crate::hardening::allows_fs_write() {
+        crate::audit::record_policy_denial();
+        return EROFS;
+    }
     let mut vfs = VFS.lock();
     let path = match vfs.resolve_path(dirfd, raw_path) {
         Ok(p) => p,
@@ -1062,6 +1100,10 @@ pub fn unlink_at(dirfd: i32, raw_path: &str, flags: u64) -> i64 {
 }
 
 pub fn rename_at(old_dirfd: i32, old_raw: &str, new_dirfd: i32, new_raw: &str) -> i64 {
+    if !crate::hardening::allows_fs_write() {
+        crate::audit::record_policy_denial();
+        return EROFS;
+    }
     let mut vfs = VFS.lock();
     let old_path = match vfs.resolve_path(old_dirfd, old_raw) {
         Ok(p) => p,
