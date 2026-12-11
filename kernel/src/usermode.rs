@@ -1,6 +1,8 @@
+use alloc::string::String;
+use alloc::vec::Vec;
 use core::arch::asm;
 use x86_64::structures::paging::{
-    FrameAllocator, Mapper, OffsetPageTable, Page, PageTableFlags, PhysFrame, Size4KiB,
+    FrameAllocator, Mapper, OffsetPageTable, Page, PageTableFlags, Size4KiB, Translate,
 };
 use x86_64::VirtAddr;
 
@@ -18,11 +20,37 @@ const AT_PAGESZ: u64 = 6;
 const AT_SECURE: u64 = 23;
 const AT_RANDOM: u64 = 25;
 
+fn write_stack_bytes(
+    mapper: &OffsetPageTable<'static>,
+    phys_mem_offset: VirtAddr,
+    vaddr: u64,
+    data: &[u8],
+) -> Result<(), &'static str> {
+    let mut written = 0usize;
+    while written < data.len() {
+        let cur_vaddr = vaddr + (written as u64);
+        let phys = mapper
+            .translate_addr(VirtAddr::new(cur_vaddr))
+            .ok_or("user stack address not mapped")?;
+        let page_rem = 4096 - ((cur_vaddr as usize) & 0xFFF);
+        let chunk = (data.len() - written).min(page_rem);
+        let dst = (phys_mem_offset + phys.as_u64()).as_mut_ptr::<u8>();
+        unsafe {
+            core::ptr::copy_nonoverlapping(data[written..written + chunk].as_ptr(), dst, chunk);
+        }
+        written += chunk;
+    }
+    Ok(())
+}
+
 pub fn prepare_user_stack(
     mapper: &mut OffsetPageTable<'static>,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
     phys_mem_offset: VirtAddr,
     loaded: &LoadedElf,
+    argv: &[String],
+    envp: &[String],
+    deterministic: bool,
 ) -> Result<u64, &'static str> {
     let stack_bottom = USER_STACK_TOP - USER_STACK_SIZE;
     let start_page = Page::<Size4KiB>::containing_address(VirtAddr::new(stack_bottom));
@@ -35,7 +63,6 @@ pub fn prepare_user_stack(
     let parent_flags =
         PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
 
-    let mut top_frame: Option<PhysFrame<Size4KiB>> = None;
     for page in Page::range_inclusive(start_page, end_page) {
         let frame = frame_allocator
             .allocate_frame()
@@ -48,42 +75,62 @@ pub fn prepare_user_stack(
                 .map_err(|_| "failed to map user stack page")?
                 .flush();
         }
-        top_frame = Some(frame);
     }
 
-    let top_frame = top_frame.ok_or("user stack has no top frame")?;
-    let top_page_base = USER_STACK_TOP - 4096;
-    let top_frame_virt = phys_mem_offset + top_frame.start_address().as_u64();
-
-    let write_bytes_at = |vaddr: u64, data: &[u8]| {
-        let offset = (vaddr - top_page_base) as usize;
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                data.as_ptr(),
-                (top_frame_virt + offset as u64).as_mut_ptr::<u8>(),
-                data.len(),
-            );
+    let rand_bytes: [u8; 16] = if deterministic {
+        [
+            0x72, 0x61, 0x6e, 0x65, 0x6c, 0x5f, 0x64, 0x65, 0x74, 0x65, 0x72, 0x6d, 0x01, 0x02,
+            0x03, 0x04,
+        ]
+    } else {
+        let tsc = unsafe { core::arch::x86_64::_rdtsc() };
+        let mut buf = [0u8; 16];
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = ((tsc >> ((i % 8) * 8)) as u8) ^ (0x5Au8.wrapping_mul((i as u8) + 1));
         }
+        buf
     };
 
-    let tsc = unsafe { core::arch::x86_64::_rdtsc() };
-    let mut rand_bytes = [0u8; 16];
-    for (i, b) in rand_bytes.iter_mut().enumerate() {
-        *b = ((tsc >> ((i % 8) * 8)) as u8) ^ (0x5Au8.wrapping_mul((i as u8) + 1));
+    let mut cursor = USER_STACK_TOP - 16;
+    let at_random_ptr = cursor;
+    write_stack_bytes(mapper, phys_mem_offset, at_random_ptr, &rand_bytes)?;
+
+    let default_argv = [String::from("ranel-guest")];
+    let effective_argv: &[String] = if argv.is_empty() { &default_argv } else { argv };
+
+    let mut argv_ptrs = Vec::with_capacity(effective_argv.len());
+    for arg in effective_argv.iter().rev() {
+        let len_with_nul = (arg.len() + 1) as u64;
+        cursor = cursor.checked_sub(len_with_nul).ok_or("stack overflow")?;
+        if cursor < stack_bottom + 4096 {
+            return Err("argv exceeds stack space");
+        }
+        write_stack_bytes(mapper, phys_mem_offset, cursor, arg.as_bytes())?;
+        write_stack_bytes(mapper, phys_mem_offset, cursor + (arg.len() as u64), &[0])?;
+        argv_ptrs.push(cursor);
     }
+    argv_ptrs.reverse();
 
-    let at_random_ptr = USER_STACK_TOP - 16;
-    write_bytes_at(at_random_ptr, &rand_bytes);
+    let mut envp_ptrs = Vec::with_capacity(envp.len());
+    for var in envp.iter().rev() {
+        let len_with_nul = (var.len() + 1) as u64;
+        cursor = cursor.checked_sub(len_with_nul).ok_or("stack overflow")?;
+        if cursor < stack_bottom + 4096 {
+            return Err("envp exceeds stack space");
+        }
+        write_stack_bytes(mapper, phys_mem_offset, cursor, var.as_bytes())?;
+        write_stack_bytes(mapper, phys_mem_offset, cursor + (var.len() as u64), &[0])?;
+        envp_ptrs.push(cursor);
+    }
+    envp_ptrs.reverse();
 
-    let argv0 = b"ranel-guest\0";
-    let argv0_ptr = at_random_ptr - (argv0.len() as u64);
-    write_bytes_at(argv0_ptr, argv0);
-
-    let words: [u64; 18] = [
-        1,              // argc
-        argv0_ptr,      // argv[0]
-        0,              // argv[1] = NULL
-        0,              // envp[0] = NULL
+    let mut words: Vec<u64> = Vec::with_capacity(18 + argv_ptrs.len() + envp_ptrs.len());
+    words.push(effective_argv.len() as u64);
+    words.extend_from_slice(&argv_ptrs);
+    words.push(0);
+    words.extend_from_slice(&envp_ptrs);
+    words.push(0);
+    words.extend_from_slice(&[
         AT_PHDR,
         loaded.phdr_vaddr,
         AT_PHENT,
@@ -98,12 +145,21 @@ pub fn prepare_user_stack(
         at_random_ptr,
         AT_NULL,
         0,
-    ];
+    ]);
 
     let table_size = (words.len() * 8) as u64;
-    let user_rsp = (argv0_ptr - table_size) & !0xFu64;
+    let user_rsp = (cursor.checked_sub(table_size).ok_or("stack overflow")?) & !0xFu64;
+    if user_rsp < stack_bottom + 4096 {
+        return Err("startup table exceeds stack space");
+    }
+
     for (idx, word) in words.iter().enumerate() {
-        write_bytes_at(user_rsp + (idx as u64) * 8, &word.to_le_bytes());
+        write_stack_bytes(
+            mapper,
+            phys_mem_offset,
+            user_rsp + (idx as u64) * 8,
+            &word.to_le_bytes(),
+        )?;
     }
 
     Ok(user_rsp)
