@@ -86,6 +86,8 @@ enum HandleKind {
     Epoll {
         interests: BTreeMap<u64, (u32, u64)>,
     },
+    Framebuffer,
+    InputEvent,
 }
 
 struct Handle {
@@ -346,6 +348,15 @@ impl VfsState {
                 m
             }
             HandleKind::Epoll { .. } => 0,
+            HandleKind::Framebuffer => POLLIN | POLLOUT,
+            HandleKind::InputEvent => {
+                crate::input::poll_ps2();
+                if crate::input::has_evdev_events() {
+                    POLLIN
+                } else {
+                    0
+                }
+            }
         };
         Some(mask)
     }
@@ -359,6 +370,8 @@ pub fn init(ram_limit_bytes: u64) {
     vfs.dirs.clear();
     vfs.dirs.insert(String::from("/"));
     vfs.dirs.insert(String::from("/tmp"));
+    vfs.dirs.insert(String::from("/dev"));
+    vfs.dirs.insert(String::from("/dev/input"));
     vfs.cwd = String::from("/");
     vfs.handles.clear();
     vfs.fds.clear();
@@ -548,11 +561,26 @@ pub fn open_at(dirfd: i32, raw_path: &str, flags: u64) -> i64 {
     let append = (flags & O_APPEND) != 0;
     let want_dir = (flags & O_DIRECTORY) != 0;
 
+    if path == "/dev/fb0" {
+        if crate::fb::info().is_none() {
+            return ENOENT;
+        }
+        let hid = vfs.alloc_handle(HandleKind::Framebuffer);
+        return vfs.alloc_fd(hid, 3) as i64;
+    }
+    if path == "/dev/input/event0" {
+        let hid = vfs.alloc_handle(HandleKind::InputEvent);
+        return vfs.alloc_fd(hid, 3) as i64;
+    }
+
     if (writable || trunc || create) && !crate::hardening::allows_fs_write() && !vfs.dirs.contains(&path) {
         crate::audit::record_policy_denial();
         return EROFS;
     }
 
+    if path == "/dev/fb0" || path == "/dev/input/event0" {
+        return Ok((0o020666, 0));
+    }
     if vfs.dirs.contains(&path) {
         if writable || trunc || create {
             return EISDIR;
@@ -717,6 +745,7 @@ pub fn read(fd: u64, dst: &mut [u8]) -> i64 {
         File(String, usize, bool),
         Pipe(u64),
         EventFd(u64, bool),
+        InputEvent,
         IsDir,
         Invalid,
     }
@@ -731,6 +760,7 @@ pub fn read(fd: u64, dst: &mut [u8]) -> i64 {
         }) => ReadAction::File(path.clone(), *offset, *readable),
         Some(HandleKind::PipeRead { pipe_id }) => ReadAction::Pipe(*pipe_id),
         Some(HandleKind::EventFd { counter, nonblock }) => ReadAction::EventFd(*counter, *nonblock),
+        Some(HandleKind::InputEvent) => ReadAction::InputEvent,
         Some(HandleKind::Directory { .. }) => ReadAction::IsDir,
         _ => ReadAction::Invalid,
     };
@@ -800,6 +830,16 @@ pub fn read(fd: u64, dst: &mut [u8]) -> i64 {
             8
         }
         ReadAction::IsDir => EISDIR,
+        ReadAction::InputEvent => {
+            drop(vfs);
+            crate::input::poll_ps2();
+            let n = crate::input::read_evdev_bytes(dst);
+            if n == 0 {
+                EAGAIN
+            } else {
+                n as i64
+            }
+        }
         ReadAction::Invalid => EBADF,
     }
 }
@@ -1081,6 +1121,9 @@ pub fn unlink_at(dirfd: i32, raw_path: &str, flags: u64) -> i64 {
         Ok(p) => p,
         Err(e) => return e,
     };
+    if path == "/dev/fb0" || path == "/dev/input/event0" {
+        return Ok((0o020666, 0));
+    }
     if vfs.dirs.contains(&path) {
         return EISDIR;
     }
@@ -1223,6 +1266,7 @@ pub fn stat_fd(fd: u64) -> Result<(u32, u64), i64> {
     let h = vfs.handles.get(&hid).ok_or(EBADF)?;
     match &h.kind {
         HandleKind::Stdin | HandleKind::Stdout | HandleKind::Stderr => Ok((0o020666, 0)),
+        HandleKind::Framebuffer | HandleKind::InputEvent => Ok((0o020666, 0)),
         HandleKind::Directory { .. } => Ok((0o040755, 0)),
         HandleKind::PipeRead { .. } | HandleKind::PipeWrite { .. } => Ok((0o010600, 0)),
         HandleKind::EventFd { .. } | HandleKind::Epoll { .. } => Ok((0o100600, 0)),
@@ -1237,6 +1281,9 @@ pub fn stat_fd(fd: u64) -> Result<(u32, u64), i64> {
 pub fn stat_path_at(dirfd: i32, raw_path: &str) -> Result<(u32, u64), i64> {
     let vfs = VFS.lock();
     let path = vfs.resolve_path(dirfd, raw_path)?;
+    if path == "/dev/fb0" || path == "/dev/input/event0" {
+        return Ok((0o020666, 0));
+    }
     if vfs.dirs.contains(&path) {
         return Ok((0o040755, 0));
     }
@@ -1249,6 +1296,28 @@ pub fn stat_path_at(dirfd: i32, raw_path: &str) -> Result<(u32, u64), i64> {
 
 pub fn fd_readiness(fd: u64) -> Option<u32> {
     VFS.lock().readiness_for_fd(fd)
+}
+
+pub fn is_framebuffer_fd(fd: u64) -> bool {
+    let vfs = VFS.lock();
+    let Some(&hid) = vfs.fds.get(&fd) else {
+        return false;
+    };
+    matches!(
+        vfs.handles.get(&hid).map(|h| &h.kind),
+        Some(HandleKind::Framebuffer)
+    )
+}
+
+pub fn is_input_fd(fd: u64) -> bool {
+    let vfs = VFS.lock();
+    let Some(&hid) = vfs.fds.get(&fd) else {
+        return false;
+    };
+    matches!(
+        vfs.handles.get(&hid).map(|h| &h.kind),
+        Some(HandleKind::InputEvent)
+    )
 }
 
 pub fn epoll_create1() -> i64 {
