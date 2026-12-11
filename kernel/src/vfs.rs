@@ -578,9 +578,6 @@ pub fn open_at(dirfd: i32, raw_path: &str, flags: u64) -> i64 {
         return EROFS;
     }
 
-    if path == "/dev/fb0" || path == "/dev/input/event0" {
-        return Ok((0o020666, 0));
-    }
     if vfs.dirs.contains(&path) {
         if writable || trunc || create {
             return EISDIR;
@@ -1121,9 +1118,6 @@ pub fn unlink_at(dirfd: i32, raw_path: &str, flags: u64) -> i64 {
         Ok(p) => p,
         Err(e) => return e,
     };
-    if path == "/dev/fb0" || path == "/dev/input/event0" {
-        return Ok((0o020666, 0));
-    }
     if vfs.dirs.contains(&path) {
         return EISDIR;
     }
