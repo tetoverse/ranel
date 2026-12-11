@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["kernel", "ranel-cli", "guests/hello", "guests/fault", "guests/loop", "guests/oom", "guests/std-app", "guests/phase5-test"]
+members = ["kernel", "ranel-cli", "guests/hello", "guests/fault", "guests/loop", "guests/oom", "guests/std-app", "guests/phase5-test", "guests/phase6-test"]
 default-members = ["ranel-cli"]
 
 [profile.dev]
