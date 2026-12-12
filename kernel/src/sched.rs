@@ -489,6 +489,13 @@ pub fn yield_now() {
     schedule_inner(None);
 }
 
+pub fn yield_with_irq() {
+    interrupts::enable();
+    core::hint::spin_loop();
+    interrupts::disable();
+    schedule_inner(None);
+}
+
 pub fn sleep_ticks(ticks: u64) {
     let wake = crate::timer::current_ticks().saturating_add(ticks.max(1));
     schedule_inner(Some(TaskState::SleepingUntil(wake)));
@@ -608,6 +615,7 @@ pub fn exit_current_thread(code: i32) -> ! {
     }
 
     if !any_sibling_left {
+        crate::vfs::close_process_fds(pid);
         wake_sync(tid);
         wake_sync(pid);
         let mut st = SCHED.lock();

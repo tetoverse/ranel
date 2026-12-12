@@ -17,6 +17,7 @@ const O_TRUNC: u64 = 0o1000;
 const O_APPEND: u64 = 0o2000;
 const O_NONBLOCK: u64 = 0o4000;
 const O_DIRECTORY: u64 = 0o200000;
+const O_CLOEXEC: u64 = 0o2000000;
 
 const AT_FDCWD: i32 = -100;
 const AT_REMOVEDIR: u64 = 0x200;
@@ -120,7 +121,8 @@ struct VfsState {
     dirs: BTreeSet<String>,
     cwd: String,
     handles: BTreeMap<u64, Handle>,
-    fds: BTreeMap<u64, u64>,
+    fds_by_pid: BTreeMap<u64, BTreeMap<u64, u64>>,
+    cloexec_by_pid: BTreeMap<u64, BTreeSet<u64>>,
     pipes: BTreeMap<u64, PipeState>,
     next_handle_id: u64,
     next_pipe_id: u64,
@@ -139,7 +141,8 @@ impl VfsState {
             dirs: BTreeSet::new(),
             cwd: String::new(),
             handles: BTreeMap::new(),
-            fds: BTreeMap::new(),
+            fds_by_pid: BTreeMap::new(),
+            cloexec_by_pid: BTreeMap::new(),
             pipes: BTreeMap::new(),
             next_handle_id: 3,
             next_pipe_id: 1,
@@ -152,6 +155,24 @@ impl VfsState {
         }
     }
 
+    fn cur_hid(&self, fd: u64) -> Option<u64> {
+        let pid = crate::sched::current_pid();
+        self.fds_by_pid.get(&pid).and_then(|m| m.get(&fd).copied())
+    }
+
+    fn cur_fds_contains(&self, fd: u64) -> bool {
+        let pid = crate::sched::current_pid();
+        self.fds_by_pid
+            .get(&pid)
+            .map(|m| m.contains_key(&fd))
+            .unwrap_or(false)
+    }
+
+    fn insert_fd(&mut self, fd: u64, hid: u64) {
+        let pid = crate::sched::current_pid();
+        self.fds_by_pid.entry(pid).or_default().insert(fd, hid);
+    }
+
     fn alloc_handle(&mut self, kind: HandleKind) -> u64 {
         let id = self.next_handle_id;
         self.next_handle_id += 1;
@@ -160,16 +181,18 @@ impl VfsState {
     }
 
     fn alloc_fd(&mut self, handle_id: u64, min_fd: u64) -> u64 {
+        let pid = crate::sched::current_pid();
+        let table = self.fds_by_pid.entry(pid).or_default();
         let mut fd = min_fd;
-        while self.fds.contains_key(&fd) {
+        while table.contains_key(&fd) {
             fd += 1;
         }
-        self.fds.insert(fd, handle_id);
+        table.insert(fd, handle_id);
         fd
     }
 
-    fn close_fd_inner(&mut self, fd: u64) -> i64 {
-        let Some(handle_id) = self.fds.remove(&fd) else {
+    fn close_fd_for_pid(&mut self, pid: u64, fd: u64) -> i64 {
+        let Some(handle_id) = self.fds_by_pid.get_mut(&pid).and_then(|m| m.remove(&fd)) else {
             return EBADF;
         };
         let remove_handle = if let Some(h) = self.handles.get_mut(&handle_id) {
@@ -274,6 +297,11 @@ impl VfsState {
         }
     }
 
+    fn close_fd_inner(&mut self, fd: u64) -> i64 {
+        let pid = crate::sched::current_pid();
+        self.close_fd_for_pid(pid, fd)
+    }
+
     fn resolve_path(&self, dirfd: i32, raw_path: &str) -> Result<String, i64> {
         if raw_path.is_empty() {
             return Err(ENOENT);
@@ -289,7 +317,7 @@ impl VfsState {
         } else if dirfd < 0 {
             return Err(EBADF);
         } else {
-            let hid = *self.fds.get(&(dirfd as u64)).ok_or(EBADF)?;
+            let hid = self.cur_hid(dirfd as u64).ok_or(EBADF)?;
             let h = self.handles.get(&hid).ok_or(EBADF)?;
             match &h.kind {
                 HandleKind::Directory { path, .. } => path.clone(),
@@ -332,7 +360,7 @@ impl VfsState {
     }
 
     fn readiness_for_fd(&self, fd: u64) -> Option<u32> {
-        let hid = *self.fds.get(&fd)?;
+        let hid = self.cur_hid(fd)?;
         let h = self.handles.get(&hid)?;
         let mask = match &h.kind {
             HandleKind::Stdin => {
@@ -418,7 +446,13 @@ pub fn init(ram_limit_bytes: u64) {
     vfs.dirs.insert(String::from("/dev/input"));
     vfs.cwd = String::from("/");
     vfs.handles.clear();
-    vfs.fds.clear();
+    vfs.fds_by_pid.clear();
+    vfs.cloexec_by_pid.clear();
+    let mut init_fds = BTreeMap::new();
+    init_fds.insert(0, 0);
+    init_fds.insert(1, 1);
+    init_fds.insert(2, 2);
+    vfs.fds_by_pid.insert(1, init_fds);
     vfs.pipes.clear();
     vfs.handles.insert(
         0,
@@ -441,9 +475,6 @@ pub fn init(ram_limit_bytes: u64) {
             kind: HandleKind::Stderr,
         },
     );
-    vfs.fds.insert(0, 0);
-    vfs.fds.insert(1, 1);
-    vfs.fds.insert(2, 2);
     vfs.next_handle_id = 3;
     vfs.next_pipe_id = 1;
     vfs.total_file_bytes = 0;
@@ -541,7 +572,7 @@ pub fn chdir(raw_path: &str) -> i64 {
 
 pub fn fchdir(fd: u64) -> i64 {
     let mut vfs = VFS.lock();
-    let Some(&hid) = vfs.fds.get(&fd) else {
+    let Some(hid) = vfs.cur_hid(fd) else {
         return EBADF;
     };
     let Some(h) = vfs.handles.get(&hid) else {
@@ -696,7 +727,12 @@ pub fn open_at(dirfd: i32, raw_path: &str, flags: u64) -> i64 {
         writable,
         append,
     });
-    vfs.alloc_fd(hid, 3) as i64
+    let fd = vfs.alloc_fd(hid, 3);
+    if (flags & O_CLOEXEC) != 0 {
+        let pid = crate::sched::current_pid();
+        vfs.cloexec_by_pid.entry(pid).or_default().insert(fd);
+    }
+    fd as i64
 }
 
 pub fn close(fd: u64) -> i64 {
@@ -709,20 +745,11 @@ pub fn dup(oldfd: u64) -> i64 {
 
 pub fn dup_min(oldfd: u64, min_fd: u64) -> i64 {
     let mut vfs = VFS.lock();
-    let Some(&hid) = vfs.fds.get(&oldfd) else {
+    let Some(hid) = vfs.cur_hid(oldfd) else {
         return EBADF;
     };
     if let Some(h) = vfs.handles.get_mut(&hid) {
         h.refcount += 1;
-        if let HandleKind::PipeRead { pipe_id } = h.kind {
-            if let Some(p) = vfs.pipes.get_mut(&pipe_id) {
-                p.readers += 1;
-            }
-        } else if let HandleKind::PipeWrite { pipe_id } = h.kind {
-            if let Some(p) = vfs.pipes.get_mut(&pipe_id) {
-                p.writers += 1;
-            }
-        }
     }
     vfs.alloc_fd(hid, min_fd) as i64
 }
@@ -733,36 +760,31 @@ pub fn dup2(oldfd: u64, newfd: u64, reject_equal: bool) -> i64 {
             return EINVAL;
         }
         let vfs = VFS.lock();
-        return if vfs.fds.contains_key(&oldfd) {
+        return if vfs.cur_fds_contains(oldfd) {
             newfd as i64
         } else {
             EBADF
         };
     }
     let mut vfs = VFS.lock();
-    let Some(&hid) = vfs.fds.get(&oldfd) else {
+    let Some(hid) = vfs.cur_hid(oldfd) else {
         return EBADF;
     };
-    if vfs.fds.contains_key(&newfd) {
+    if vfs.cur_fds_contains(newfd) {
         vfs.close_fd_inner(newfd);
     }
     if let Some(h) = vfs.handles.get_mut(&hid) {
         h.refcount += 1;
-        if let HandleKind::PipeRead { pipe_id } = h.kind {
-            if let Some(p) = vfs.pipes.get_mut(&pipe_id) {
-                p.readers += 1;
-            }
-        } else if let HandleKind::PipeWrite { pipe_id } = h.kind {
-            if let Some(p) = vfs.pipes.get_mut(&pipe_id) {
-                p.writers += 1;
-            }
-        }
     }
-    vfs.fds.insert(newfd, hid);
+    vfs.insert_fd(newfd, hid);
+    let pid = crate::sched::current_pid();
+    if let Some(set) = vfs.cloexec_by_pid.get_mut(&pid) {
+        set.remove(&newfd);
+    }
     newfd as i64
 }
 
-pub fn pipe2() -> Result<(u64, u64), i64> {
+pub fn pipe2(flags: u64) -> Result<(u64, u64), i64> {
     let mut vfs = VFS.lock();
     let pipe_id = vfs.next_pipe_id;
     vfs.next_pipe_id += 1;
@@ -778,6 +800,12 @@ pub fn pipe2() -> Result<(u64, u64), i64> {
     let w_hid = vfs.alloc_handle(HandleKind::PipeWrite { pipe_id });
     let r_fd = vfs.alloc_fd(r_hid, 3);
     let w_fd = vfs.alloc_fd(w_hid, 3);
+    if (flags & O_CLOEXEC) != 0 {
+        let pid = crate::sched::current_pid();
+        let set = vfs.cloexec_by_pid.entry(pid).or_default();
+        set.insert(r_fd);
+        set.insert(w_fd);
+    }
     Ok((r_fd, w_fd))
 }
 
@@ -788,12 +816,17 @@ pub fn eventfd2(initval: u64, flags: u64) -> i64 {
         counter: initval,
         nonblock: (flags & EFD_NONBLOCK) != 0,
     });
-    vfs.alloc_fd(hid, 3) as i64
+    let fd = vfs.alloc_fd(hid, 3);
+    if (flags & O_CLOEXEC) != 0 {
+        let pid = crate::sched::current_pid();
+        vfs.cloexec_by_pid.entry(pid).or_default().insert(fd);
+    }
+    fd as i64
 }
 
 pub fn read(fd: u64, dst: &mut [u8]) -> i64 {
     let mut vfs = VFS.lock();
-    let Some(&hid) = vfs.fds.get(&fd) else {
+    let Some(hid) = vfs.cur_hid(fd) else {
         return EBADF;
     };
 
@@ -871,18 +904,27 @@ pub fn read(fd: u64, dst: &mut [u8]) -> i64 {
             count as i64
         }
         ReadAction::Pipe(pipe_id) => {
-            let Some(pipe) = vfs.pipes.get_mut(&pipe_id) else {
-                return EBADF;
-            };
-            if pipe.buf.is_empty() {
-                return if pipe.writers == 0 { 0 } else { EAGAIN };
+            drop(vfs);
+            loop {
+                let mut vfs2 = VFS.lock();
+                let Some(pipe) = vfs2.pipes.get_mut(&pipe_id) else {
+                    return EBADF;
+                };
+                if pipe.buf.is_empty() {
+                    if pipe.writers == 0 {
+                        return 0;
+                    }
+                    drop(vfs2);
+                    crate::sched::yield_with_irq();
+                    continue;
+                }
+                let count = pipe.buf.len().min(dst.len());
+                for byte in dst[..count].iter_mut() {
+                    *byte = pipe.buf.pop_front().unwrap();
+                }
+                vfs2.total_file_bytes = vfs2.total_file_bytes.saturating_sub(count as u64);
+                return count as i64;
             }
-            let count = pipe.buf.len().min(dst.len());
-            for byte in dst[..count].iter_mut() {
-                *byte = pipe.buf.pop_front().unwrap();
-            }
-            vfs.total_file_bytes = vfs.total_file_bytes.saturating_sub(count as u64);
-            count as i64
         }
         ReadAction::EventFd(counter, nonblock) => {
             if dst.len() < 8 {
@@ -1007,7 +1049,7 @@ pub fn read(fd: u64, dst: &mut [u8]) -> i64 {
 
 pub fn write(fd: u64, src: &[u8]) -> i64 {
     let mut vfs = VFS.lock();
-    let Some(&hid) = vfs.fds.get(&fd) else {
+    let Some(hid) = vfs.cur_hid(fd) else {
         return EBADF;
     };
 
@@ -1135,7 +1177,7 @@ pub fn write(fd: u64, src: &[u8]) -> i64 {
 
 pub fn pread(fd: u64, offset: usize, dst: &mut [u8]) -> i64 {
     let vfs = VFS.lock();
-    let Some(&hid) = vfs.fds.get(&fd) else {
+    let Some(hid) = vfs.cur_hid(fd) else {
         return EBADF;
     };
     let Some(h) = vfs.handles.get(&hid) else {
@@ -1165,7 +1207,7 @@ pub fn pwrite(fd: u64, offset: usize, src: &[u8]) -> i64 {
         return EROFS;
     }
     let mut vfs = VFS.lock();
-    let Some(&hid) = vfs.fds.get(&fd) else {
+    let Some(hid) = vfs.cur_hid(fd) else {
         return EBADF;
     };
     let (path, writable) = match vfs.handles.get(&hid).map(|h| &h.kind) {
@@ -1202,7 +1244,7 @@ pub fn pwrite(fd: u64, offset: usize, src: &[u8]) -> i64 {
 
 pub fn read_file_region(fd: u64, offset: usize, len: usize) -> Result<Vec<u8>, i64> {
     let vfs = VFS.lock();
-    let hid = *vfs.fds.get(&fd).ok_or(EBADF)?;
+    let hid = vfs.cur_hid(fd).ok_or(EBADF)?;
     let h = vfs.handles.get(&hid).ok_or(EBADF)?;
     let HandleKind::RegularFile { path, readable, .. } = &h.kind else {
         return Err(EBADF);
@@ -1224,7 +1266,7 @@ pub fn ftruncate(fd: u64, new_len: u64) -> i64 {
         return EROFS;
     }
     let mut vfs = VFS.lock();
-    let Some(&hid) = vfs.fds.get(&fd) else {
+    let Some(hid) = vfs.cur_hid(fd) else {
         return EBADF;
     };
     match vfs.handles.get(&hid).map(|h| &h.kind) {
@@ -1268,7 +1310,7 @@ pub fn ftruncate(fd: u64, new_len: u64) -> i64 {
 
 pub fn lseek(fd: u64, offset: i64, whence: u64) -> i64 {
     let mut vfs = VFS.lock();
-    let Some(&hid) = vfs.fds.get(&fd) else {
+    let Some(hid) = vfs.cur_hid(fd) else {
         return EBADF;
     };
     if let Some(HandleKind::MemFd { shm_id, offset: cur_off }) = vfs.handles.get(&hid).map(|h| &h.kind) {
@@ -1426,7 +1468,7 @@ pub fn rename_at(old_dirfd: i32, old_raw: &str, new_dirfd: i32, new_raw: &str) -
 
 pub fn getdents64(fd: u64, dst: &mut [u8]) -> i64 {
     let mut vfs = VFS.lock();
-    let Some(&hid) = vfs.fds.get(&fd) else {
+    let Some(hid) = vfs.cur_hid(fd) else {
         return EBADF;
     };
     let Some(h) = vfs.handles.get_mut(&hid) else {
@@ -1470,7 +1512,7 @@ pub fn getdents64(fd: u64, dst: &mut [u8]) -> i64 {
 
 pub fn stat_fd(fd: u64) -> Result<(u32, u64), i64> {
     let vfs = VFS.lock();
-    let hid = *vfs.fds.get(&fd).ok_or(EBADF)?;
+    let hid = vfs.cur_hid(fd).ok_or(EBADF)?;
     let h = vfs.handles.get(&hid).ok_or(EBADF)?;
     match &h.kind {
         HandleKind::Stdin | HandleKind::Stdout | HandleKind::Stderr => Ok((0o020666, 0)),
@@ -1513,7 +1555,7 @@ pub fn fd_readiness(fd: u64) -> Option<u32> {
 
 pub fn is_framebuffer_fd(fd: u64) -> bool {
     let vfs = VFS.lock();
-    let Some(&hid) = vfs.fds.get(&fd) else {
+    let Some(hid) = vfs.cur_hid(fd) else {
         return false;
     };
     matches!(
@@ -1524,7 +1566,7 @@ pub fn is_framebuffer_fd(fd: u64) -> bool {
 
 pub fn is_input_fd(fd: u64) -> bool {
     let vfs = VFS.lock();
-    let Some(&hid) = vfs.fds.get(&fd) else {
+    let Some(hid) = vfs.cur_hid(fd) else {
         return false;
     };
     matches!(
@@ -1546,10 +1588,10 @@ pub fn epoll_ctl(epfd: u64, op: u64, target_fd: u64, events: u32, data: u64) -> 
         return EINVAL;
     }
     let mut vfs = VFS.lock();
-    if !vfs.fds.contains_key(&target_fd) {
+    if !vfs.cur_fds_contains(target_fd) {
         return EBADF;
     }
-    let Some(&hid) = vfs.fds.get(&epfd) else {
+    let Some(hid) = vfs.cur_hid(epfd) else {
         return EBADF;
     };
     let Some(h) = vfs.handles.get_mut(&hid) else {
@@ -1586,7 +1628,7 @@ pub fn epoll_ctl(epfd: u64, op: u64, target_fd: u64, events: u32, data: u64) -> 
 
 pub fn epoll_wait(epfd: u64, max_events: usize) -> Result<Vec<(u32, u64)>, i64> {
     let vfs = VFS.lock();
-    let hid = *vfs.fds.get(&epfd).ok_or(EBADF)?;
+    let hid = vfs.cur_hid(epfd).ok_or(EBADF)?;
     let h = vfs.handles.get(&hid).ok_or(EBADF)?;
     let HandleKind::Epoll { interests } = &h.kind else {
         return Err(EINVAL);
@@ -1651,7 +1693,7 @@ pub fn open_memfd(size: usize) -> i64 {
 
 pub fn memfd_shm_id_for_fd(fd: u64) -> Option<u64> {
     let vfs = VFS.lock();
-    let hid = *vfs.fds.get(&fd)?;
+    let hid = vfs.cur_hid(fd)?;
     match vfs.handles.get(&hid).map(|h| &h.kind) {
         Some(HandleKind::MemFd { shm_id, .. }) => Some(*shm_id),
         _ => None,
@@ -1670,7 +1712,7 @@ pub fn open_timerfd(nonblock: bool) -> i64 {
 
 pub fn set_timerfd(fd: u64, interval_ms: u64, initial_ms: u64) -> i64 {
     let mut vfs = VFS.lock();
-    let Some(&hid) = vfs.fds.get(&fd) else {
+    let Some(hid) = vfs.cur_hid(fd) else {
         return EBADF;
     };
     let Some(h) = vfs.handles.get_mut(&hid) else {
@@ -1695,7 +1737,7 @@ pub fn set_timerfd(fd: u64, interval_ms: u64, initial_ms: u64) -> i64 {
 
 pub fn get_timerfd(fd: u64) -> Option<(u64, u64)> {
     let vfs = VFS.lock();
-    let hid = *vfs.fds.get(&fd)?;
+    let hid = vfs.cur_hid(fd)?;
     match vfs.handles.get(&hid).map(|h| &h.kind) {
         Some(HandleKind::TimerFd {
             interval_ms,
@@ -1727,7 +1769,7 @@ pub fn open_unix_socket(sock_id: u64, nonblock: bool) -> i64 {
 
 pub fn unix_sock_id_for_fd(fd: u64) -> Option<(u64, bool)> {
     let vfs = VFS.lock();
-    let hid = *vfs.fds.get(&fd)?;
+    let hid = vfs.cur_hid(fd)?;
     match vfs.handles.get(&hid).map(|h| &h.kind) {
         Some(HandleKind::UnixSocket { sock_id, nonblock }) => Some((*sock_id, *nonblock)),
         _ => None,
@@ -1736,7 +1778,7 @@ pub fn unix_sock_id_for_fd(fd: u64) -> Option<(u64, bool)> {
 
 pub fn export_handle_for_fd(fd: u64) -> Option<u64> {
     let mut vfs = VFS.lock();
-    let hid = *vfs.fds.get(&fd)?;
+    let hid = vfs.cur_hid(fd)?;
     if let Some(h) = vfs.handles.get_mut(&hid) {
         h.refcount += 1;
         Some(hid)
@@ -1751,4 +1793,76 @@ pub fn install_handle_as_fd(hid: u64) -> i64 {
         return EBADF;
     }
     vfs.alloc_fd(hid, 3) as i64
+}
+
+pub fn fork_fds(parent_pid: u64, child_pid: u64) {
+    let mut vfs = VFS.lock();
+    let cloned = vfs
+        .fds_by_pid
+        .get(&parent_pid)
+        .cloned()
+        .unwrap_or_default();
+    for &hid in cloned.values() {
+        if let Some(h) = vfs.handles.get_mut(&hid) {
+            h.refcount += 1;
+        }
+    }
+    vfs.fds_by_pid.insert(child_pid, cloned);
+    if let Some(cset) = vfs.cloexec_by_pid.get(&parent_pid).cloned() {
+        vfs.cloexec_by_pid.insert(child_pid, cset);
+    }
+}
+
+pub fn set_cloexec(fd: u64, enabled: bool) {
+    let mut vfs = VFS.lock();
+    if !vfs.cur_fds_contains(fd) {
+        return;
+    }
+    let pid = crate::sched::current_pid();
+    if enabled {
+        vfs.cloexec_by_pid.entry(pid).or_default().insert(fd);
+    } else if let Some(set) = vfs.cloexec_by_pid.get_mut(&pid) {
+        set.remove(&fd);
+    }
+}
+
+pub fn get_cloexec(fd: u64) -> i64 {
+    let vfs = VFS.lock();
+    if !vfs.cur_fds_contains(fd) {
+        return EBADF;
+    }
+    let pid = crate::sched::current_pid();
+    let is_set = vfs
+        .cloexec_by_pid
+        .get(&pid)
+        .map(|s| s.contains(&fd))
+        .unwrap_or(false);
+    i64::from(is_set)
+}
+
+pub fn close_cloexec_fds() {
+    let mut vfs = VFS.lock();
+    let pid = crate::sched::current_pid();
+    let to_close: Vec<u64> = vfs
+        .cloexec_by_pid
+        .remove(&pid)
+        .map(|s| s.into_iter().collect())
+        .unwrap_or_default();
+    for fd in to_close {
+        vfs.close_fd_for_pid(pid, fd);
+    }
+}
+
+pub fn close_process_fds(pid: u64) {
+    let mut vfs = VFS.lock();
+    vfs.cloexec_by_pid.remove(&pid);
+    let fds_to_close: Vec<u64> = vfs
+        .fds_by_pid
+        .get(&pid)
+        .map(|m| m.keys().copied().collect())
+        .unwrap_or_default();
+    for fd in fds_to_close {
+        vfs.close_fd_for_pid(pid, fd);
+    }
+    vfs.fds_by_pid.remove(&pid);
 }

@@ -714,7 +714,17 @@ fn write_from_user<F: FnOnce(&[u8]) -> i64>(user_ptr: u64, len: usize, writer: F
             }
         }
         SYS_ACCESS => handle_access(AT_FDCWD, arg1, arg2),
-        SYS_PIPE | SYS_PIPE2 => match crate::vfs::pipe2() {
+        SYS_PIPE => match crate::vfs::pipe2(0) {
+            Ok((r_fd, w_fd)) => {
+                let pair = [r_fd as i32, w_fd as i32];
+                match write_user_val(arg1, &pair) {
+                    Ok(()) => 0,
+                    Err(e) => e,
+                }
+            }
+            Err(e) => e,
+        },
+        SYS_PIPE2 => match crate::vfs::pipe2(arg2) {
             Ok((r_fd, w_fd)) => {
                 let pair = [r_fd as i32, w_fd as i32];
                 match write_user_val(arg1, &pair) {
@@ -726,7 +736,13 @@ fn write_from_user<F: FnOnce(&[u8]) -> i64>(user_ptr: u64, len: usize, writer: F
         },
         SYS_DUP => crate::vfs::dup(arg1),
         SYS_DUP2 => crate::vfs::dup2(arg1, arg2, false),
-        SYS_DUP3 => crate::vfs::dup2(arg1, arg2, true),
+        SYS_DUP3 => {
+            let r = crate::vfs::dup2(arg1, arg2, true);
+            if r >= 0 && (arg3 & 0o2000000) != 0 {
+                crate::vfs::set_cloexec(r as u64, true);
+            }
+            r
+        }
         SYS_GETPID => crate::sched::current_pid() as i64,
         SYS_GETTID => crate::sched::current_tid() as i64,
         SYS_GETPPID => crate::sched::current_ppid() as i64,
@@ -793,8 +809,20 @@ fn write_from_user<F: FnOnce(&[u8]) -> i64>(user_ptr: u64, len: usize, writer: F
             }
         }
         SYS_FCNTL => match arg2 {
-            F_DUPFD | F_DUPFD_CLOEXEC => crate::vfs::dup_min(arg1, arg3),
-            F_GETFD | F_SETFD | F_GETFL | F_SETFL => 0,
+            F_DUPFD => crate::vfs::dup_min(arg1, arg3),
+            F_DUPFD_CLOEXEC => {
+                let r = crate::vfs::dup_min(arg1, arg3);
+                if r >= 0 {
+                    crate::vfs::set_cloexec(r as u64, true);
+                }
+                r
+            }
+            F_GETFD => crate::vfs::get_cloexec(arg1),
+            F_SETFD => {
+                crate::vfs::set_cloexec(arg1, (arg3 & 1) != 0);
+                0
+            }
+            F_GETFL | F_SETFL => 0,
             _ => 0,
         },
         SYS_FTRUNCATE => crate::vfs::ftruncate(arg1, arg2),
@@ -1220,6 +1248,10 @@ fn handle_clone(
     let (tid, pid) =
         crate::sched::spawn_user_task(same_process, cr3_phys, fs_base, gs_base, clear_tid, irq_frame);
 
+    if !same_process {
+        crate::vfs::fork_fds(crate::sched::current_pid(), pid);
+    }
+
     if (flags & CLONE_PARENT_SETTID) != 0 && ptid != 0 {
         let _ = write_user_val(ptid, &(tid as u32));
     }
@@ -1356,6 +1388,7 @@ fn handle_execve(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64, envp_pt
         return -8;
     };
 
+    crate::vfs::close_cloexec_fds();
     frame.rcx = new_entry;
     frame.rsp = new_rsp;
     frame.r11 = 0x202;
