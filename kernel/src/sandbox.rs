@@ -605,6 +605,12 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64
         return base as i64;
     }
 
+    if (flags & MAP_ANONYMOUS) == 0 && (flags & MAP_SHARED) != 0 {
+        if let Some(shm_id) = crate::vfs::memfd_shm_id_for_fd(fd) {
+            return map_shm_segment(shm_id, addr, len, prot, (flags & MAP_FIXED) != 0);
+        }
+    }
+
     let file_data: Option<Vec<u8>> = if (flags & MAP_ANONYMOUS) == 0 {
         if (offset & 4095) != 0 {
             return EINVAL;
@@ -815,6 +821,76 @@ pub fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
         }
     }
     0
+}
+
+pub fn map_shm_segment(shm_id: u64, addr: u64, len: u64, prot: u64, fixed: bool) -> i64 {
+    if let Err(e) = check_prot_policy(prot) {
+        return e;
+    }
+    let aligned_len = ((len.max(4096)) + 4095) & !4095;
+    let page_count = (aligned_len / 4096) as usize;
+    let mut guard = RUNTIME.lock();
+    let Some(rt) = guard.as_mut() else {
+        return ENOMEM;
+    };
+    let phys_mem_offset = rt.phys_mem_offset;
+    let frames = {
+        let fa = &mut rt.frame_allocator;
+        crate::ipc::shm_get_or_init_frames(shm_id, page_count, |init_slice| {
+            let frame = fa.allocate_frame()?;
+            let phys = frame.start_address().as_u64();
+            let dst = (phys_mem_offset + phys).as_mut_ptr::<u8>();
+            unsafe {
+                core::ptr::write_bytes(dst, 0, 4096);
+                if let Some(s) = init_slice {
+                    core::ptr::copy_nonoverlapping(s.as_ptr(), dst, s.len().min(4096));
+                }
+            }
+            Some(phys)
+        })
+    };
+    let Some(frames) = frames else {
+        return ENOMEM;
+    };
+
+    let base = if fixed && addr >= USER_ADDR_MIN && (addr & 4095) == 0 {
+        addr
+    } else {
+        let candidate = rt.mmap_next;
+        let end = candidate.saturating_add(aligned_len);
+        if end > GUEST_MMAP_LIMIT {
+            return ENOMEM;
+        }
+        rt.mmap_next = end;
+        candidate
+    };
+
+    let leaf_flags = flags_from_prot(prot) | crate::memory::SHARED_FLAG;
+    let parent_flags =
+        PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
+    let mut mapper = rt.active_mapper();
+    for (idx, phys) in frames.iter().enumerate() {
+        let page_vaddr = VirtAddr::new(base + (idx as u64) * 4096);
+        let page = Page::<Size4KiB>::containing_address(page_vaddr);
+        let frame = PhysFrame::containing_address(PhysAddr::new(*phys));
+        unsafe {
+            if mapper
+                .map_to_with_table_flags(
+                    page,
+                    frame,
+                    leaf_flags,
+                    parent_flags,
+                    &mut rt.frame_allocator,
+                )
+                .is_err()
+            {
+                return ENOMEM;
+            }
+        }
+        x86_64::instructions::tlb::flush(page_vaddr);
+    }
+    crate::ipc::record_shm_attach(base, shm_id);
+    base as i64
 }
 
 pub fn try_handle_cow_fault(fault_addr: u64) -> bool {

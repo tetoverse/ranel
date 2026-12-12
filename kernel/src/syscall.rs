@@ -36,11 +36,27 @@ const SYS_WRITEV: u64 = 20;
 const SYS_ACCESS: u64 = 21;
 const SYS_PIPE: u64 = 22;
 const SYS_SCHED_YIELD: u64 = 24;
+const SYS_SHMGET: u64 = 29;
+const SYS_SHMAT: u64 = 30;
+const SYS_SHMCTL: u64 = 31;
 const SYS_DUP: u64 = 32;
 const SYS_DUP2: u64 = 33;
 const SYS_NANOSLEEP: u64 = 35;
 const SYS_GETPID: u64 = 39;
 const SYS_SENDFILE: u64 = 40;
+const SYS_SOCKET: u64 = 41;
+const SYS_CONNECT: u64 = 42;
+const SYS_ACCEPT: u64 = 43;
+const SYS_SENDTO: u64 = 44;
+const SYS_RECVFROM: u64 = 45;
+const SYS_SENDMSG: u64 = 46;
+const SYS_RECVMSG: u64 = 47;
+const SYS_SHUTDOWN: u64 = 48;
+const SYS_BIND: u64 = 49;
+const SYS_LISTEN: u64 = 50;
+const SYS_GETSOCKNAME: u64 = 51;
+const SYS_GETPEERNAME: u64 = 52;
+const SYS_SOCKETPAIR: u64 = 53;
 const SYS_CLONE: u64 = 56;
 const SYS_FORK: u64 = 57;
 const SYS_VFORK: u64 = 58;
@@ -49,6 +65,7 @@ const SYS_EXIT: u64 = 60;
 const SYS_WAIT4: u64 = 61;
 const SYS_KILL: u64 = 62;
 const SYS_UNAME: u64 = 63;
+const SYS_SHMDT: u64 = 67;
 const SYS_FCNTL: u64 = 72;
 const SYS_FTRUNCATE: u64 = 77;
 const SYS_GETCWD: u64 = 79;
@@ -100,7 +117,12 @@ const SYS_PPOLL: u64 = 271;
 const SYS_SET_ROBUST_LIST: u64 = 273;
 const SYS_GET_ROBUST_LIST: u64 = 274;
 const SYS_EPOLL_PWAIT: u64 = 281;
+const SYS_TIMERFD_CREATE: u64 = 283;
 const SYS_EVENTFD: u64 = 284;
+const SYS_TIMERFD_SETTIME: u64 = 286;
+const SYS_TIMERFD_GETTIME: u64 = 287;
+const SYS_ACCEPT4: u64 = 288;
+const SYS_SIGNALFD4: u64 = 289;
 const SYS_EVENTFD2: u64 = 290;
 const SYS_EPOLL_CREATE1: u64 = 291;
 const SYS_DUP3: u64 = 292;
@@ -108,6 +130,7 @@ const SYS_PIPE2: u64 = 293;
 const SYS_PRLIMIT64: u64 = 302;
 const SYS_RENAMEAT2: u64 = 316;
 const SYS_GETRANDOM: u64 = 318;
+const SYS_MEMFD_CREATE: u64 = 319;
 const SYS_EXECVEAT: u64 = 322;
 const SYS_STATX: u64 = 332;
 const SYS_CLONE3: u64 = 435;
@@ -991,6 +1014,40 @@ fn write_from_user<F: FnOnce(&[u8]) -> i64>(user_ptr: u64, len: usize, writer: F
             }
         }
         SYS_STATX => ENOSYS,
+        SYS_MEMFD_CREATE => crate::vfs::open_memfd(0),
+        SYS_SHMGET => crate::ipc::create_shm(Some(arg1 as i32), (arg2 as usize).max(4096)) as i64,
+        SYS_SHMAT => {
+            let sz = crate::ipc::shm_size(arg1).max(4096) as u64;
+            let prot = if (arg3 & 0x1000) != 0 { 1 } else { 3 }; // SHM_RDONLY
+            crate::sandbox::map_shm_segment(arg1, arg2, sz, prot, arg2 != 0)
+        }
+        SYS_SHMDT => {
+            if let Some(shm_id) = crate::ipc::remove_shm_attach(arg1) {
+                let sz = crate::ipc::shm_size(shm_id).max(4096) as u64;
+                crate::sandbox::sys_munmap(arg1, sz);
+            }
+            0
+        }
+        SYS_SHMCTL => 0,
+        SYS_TIMERFD_CREATE => crate::vfs::open_timerfd((arg2 & 0o4000) != 0),
+        SYS_TIMERFD_SETTIME => handle_timerfd_settime(arg1, arg3, arg4),
+        SYS_TIMERFD_GETTIME => handle_timerfd_gettime(arg1, arg2),
+        SYS_SIGNALFD4 => {
+            let mask = read_user_val::<u64>(arg2).unwrap_or(0);
+            crate::vfs::open_signalfd(mask, (arg4 & 0o4000) != 0)
+        }
+        SYS_SOCKET => handle_socket(arg1, arg2),
+        SYS_SOCKETPAIR => handle_socketpair(arg1, arg2, arg4),
+        SYS_BIND => handle_bind(arg1, arg2, arg3),
+        SYS_LISTEN => handle_listen(arg1),
+        SYS_CONNECT => handle_connect(arg1, arg2, arg3),
+        SYS_ACCEPT => handle_accept(arg1, 0),
+        SYS_ACCEPT4 => handle_accept(arg1, arg4),
+        SYS_SENDTO => handle_sendto(arg1, arg2, arg3),
+        SYS_RECVFROM => handle_recvfrom(arg1, arg2, arg3),
+        SYS_SENDMSG => handle_sendmsg(arg1, arg2),
+        SYS_RECVMSG => handle_recvmsg(arg1, arg2),
+        SYS_SHUTDOWN | SYS_GETSOCKNAME | SYS_GETPEERNAME => 0,
         SYS_EXIT => crate::sched::exit_current_thread(arg1 as i32),
         SYS_EXIT_GROUP => crate::sched::exit_process_group(arg1 as i32),
         _ => {
@@ -1307,4 +1364,335 @@ fn handle_execve(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64, envp_pt
     frame.rsi = 0;
     frame.rdx = 0;
     0
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ITimerSpec {
+    it_interval: TimeSpec,
+    it_value: TimeSpec,
+}
+
+fn ts_to_ms(ts: TimeSpec) -> u64 {
+    if ts.tv_sec <= 0 && ts.tv_nsec <= 0 {
+        return 0;
+    }
+    (ts.tv_sec.max(0) as u64)
+        .saturating_mul(1000)
+        .saturating_add((ts.tv_nsec.max(0) as u64).div_ceil(1_000_000))
+        .max(1)
+}
+
+fn handle_timerfd_settime(fd: u64, new_ptr: u64, old_ptr: u64) -> i64 {
+    if old_ptr != 0 {
+        let _ = handle_timerfd_gettime(fd, old_ptr);
+    }
+    let Ok(spec) = read_user_val::<ITimerSpec>(new_ptr) else {
+        return -14;
+    };
+    crate::vfs::set_timerfd(fd, ts_to_ms(spec.it_interval), ts_to_ms(spec.it_value))
+}
+
+fn handle_timerfd_gettime(fd: u64, cur_ptr: u64) -> i64 {
+    let Some((iv_ms, rem_ms)) = crate::vfs::get_timerfd(fd) else {
+        return -9;
+    };
+    let spec = ITimerSpec {
+        it_interval: TimeSpec {
+            tv_sec: (iv_ms / 1000) as i64,
+            tv_nsec: ((iv_ms % 1000) * 1_000_000) as i64,
+        },
+        it_value: TimeSpec {
+            tv_sec: (rem_ms / 1000) as i64,
+            tv_nsec: ((rem_ms % 1000) * 1_000_000) as i64,
+        },
+    };
+    match write_user_val(cur_ptr, &spec) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+fn handle_socket(domain: u64, sock_type: u64) -> i64 {
+    if domain != 1 {
+        return -97; // EAFNOSUPPORT
+    }
+    let nonblock = (sock_type & 0o4000) != 0;
+    let id = crate::ipc::create_unix_socket(sock_type as u32);
+    crate::vfs::open_unix_socket(id, nonblock)
+}
+
+fn handle_socketpair(domain: u64, sock_type: u64, sv_ptr: u64) -> i64 {
+    if domain != 1 {
+        return -97;
+    }
+    let nonblock = (sock_type & 0o4000) != 0;
+    let (s0, s1) = crate::ipc::create_unix_pair(sock_type as u32);
+    let fd0 = crate::vfs::open_unix_socket(s0, nonblock);
+    let fd1 = crate::vfs::open_unix_socket(s1, nonblock);
+    if fd0 < 0 || fd1 < 0 {
+        return -24;
+    }
+    let pair = [fd0 as i32, fd1 as i32];
+    match write_user_val(sv_ptr, &pair) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+fn read_sockaddr_un(addr_ptr: u64, addr_len: u64) -> Result<alloc::string::String, i64> {
+    if addr_ptr == 0 || addr_len < 3 {
+        return Err(EINVAL);
+    }
+    let cap = (addr_len as usize).min(110);
+    let mut raw = vec![0u8; cap];
+    copy_from_user(&mut raw, addr_ptr)?;
+    let path_bytes = &raw[2..];
+    if path_bytes[0] == 0 {
+        // Abstract namespace
+        let end = path_bytes[1..]
+            .iter()
+            .position(|&b| b == 0)
+            .map(|p| p + 1)
+            .unwrap_or(path_bytes.len());
+        let name = alloc::string::String::from_utf8_lossy(&path_bytes[1..end]);
+        Ok(alloc::format!("@{}", name))
+    } else {
+        let end = path_bytes
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(path_bytes.len());
+        Ok(alloc::string::String::from(
+            alloc::string::String::from_utf8_lossy(&path_bytes[..end]).as_ref(),
+        ))
+    }
+}
+
+fn handle_bind(fd: u64, addr_ptr: u64, addr_len: u64) -> i64 {
+    let Some((sock_id, _)) = crate::vfs::unix_sock_id_for_fd(fd) else {
+        return -88;
+    };
+    match read_sockaddr_un(addr_ptr, addr_len) {
+        Ok(addr) => crate::ipc::unix_bind(sock_id, &addr),
+        Err(e) => e,
+    }
+}
+
+fn handle_listen(fd: u64) -> i64 {
+    let Some((sock_id, _)) = crate::vfs::unix_sock_id_for_fd(fd) else {
+        return -88;
+    };
+    crate::ipc::unix_listen(sock_id)
+}
+
+fn handle_connect(fd: u64, addr_ptr: u64, addr_len: u64) -> i64 {
+    let Some((sock_id, _)) = crate::vfs::unix_sock_id_for_fd(fd) else {
+        return -88;
+    };
+    match read_sockaddr_un(addr_ptr, addr_len) {
+        Ok(addr) => crate::ipc::unix_connect(sock_id, &addr),
+        Err(e) => e,
+    }
+}
+
+fn handle_accept(fd: u64, flags: u64) -> i64 {
+    let Some((sock_id, nonblock)) = crate::vfs::unix_sock_id_for_fd(fd) else {
+        return -88;
+    };
+    let child_nonblock = (flags & 0o4000) != 0;
+    loop {
+        match crate::ipc::unix_try_accept(sock_id) {
+            Ok(Some(new_sock_id)) => return crate::vfs::open_unix_socket(new_sock_id, child_nonblock),
+            Ok(None) => {
+                if nonblock {
+                    return -11; // EAGAIN
+                }
+                crate::sched::yield_now();
+            }
+            Err(e) => return e,
+        }
+    }
+}
+
+fn handle_sendto(fd: u64, buf_ptr: u64, len: u64) -> i64 {
+    let Some((sock_id, _)) = crate::vfs::unix_sock_id_for_fd(fd) else {
+        return -88;
+    };
+    let capped = len.min(65536) as usize;
+    if capped == 0 {
+        return crate::ipc::unix_send(sock_id, &[], alloc::vec::Vec::new());
+    }
+    let mut buf = vec![0u8; capped];
+    match copy_from_user(&mut buf, buf_ptr) {
+        Ok(()) => crate::ipc::unix_send(sock_id, &buf, alloc::vec::Vec::new()),
+        Err(e) => e,
+    }
+}
+
+fn handle_recvfrom(fd: u64, buf_ptr: u64, len: u64) -> i64 {
+    let Some((sock_id, nonblock)) = crate::vfs::unix_sock_id_for_fd(fd) else {
+        return -88;
+    };
+    let capped = len.min(65536) as usize;
+    loop {
+        match crate::ipc::unix_try_recv(sock_id, capped) {
+            Ok(Some(msg)) => {
+                let n = msg.data.len().min(capped);
+                if n > 0 {
+                    if let Err(e) = copy_to_user(buf_ptr, &msg.data[..n]) {
+                        return e;
+                    }
+                }
+                return n as i64;
+            }
+            Ok(None) => {
+                if nonblock {
+                    return -11;
+                }
+                crate::sched::yield_now();
+            }
+            Err(e) => return e,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct UserMsgHdr {
+    msg_name: u64,
+    msg_namelen: u32,
+    _pad0: u32,
+    msg_iov: u64,
+    msg_iovlen: u64,
+    msg_control: u64,
+    msg_controllen: u64,
+    msg_flags: u32,
+    _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct UserCMsgHdr {
+    cmsg_len: u64,
+    cmsg_level: i32,
+    cmsg_type: i32,
+}
+
+fn handle_sendmsg(fd: u64, msg_ptr: u64) -> i64 {
+    let Some((sock_id, _)) = crate::vfs::unix_sock_id_for_fd(fd) else {
+        return -88;
+    };
+    let Ok(hdr) = read_user_val::<UserMsgHdr>(msg_ptr) else {
+        return -14;
+    };
+    let mut payload = alloc::vec::Vec::new();
+    for i in 0..hdr.msg_iovlen.min(64) {
+        let Ok(iov) = read_user_val::<IoVec>(hdr.msg_iov + i * 16) else {
+            return -14;
+        };
+        let len = iov.len.min(65536) as usize;
+        if len > 0 {
+            let mut chunk = vec![0u8; len];
+            if let Err(e) = copy_from_user(&mut chunk, iov.base) {
+                return e;
+            }
+            payload.extend_from_slice(&chunk);
+        }
+    }
+
+    let mut rights = alloc::vec::Vec::new();
+    if hdr.msg_control != 0 && hdr.msg_controllen >= 16 {
+        if let Ok(cm) = read_user_val::<UserCMsgHdr>(hdr.msg_control) {
+            if cm.cmsg_level == 1 && cm.cmsg_type == 1 && cm.cmsg_len > 16 {
+                let fd_count = ((cm.cmsg_len - 16) / 4).min(16);
+                for j in 0..fd_count {
+                    if let Ok(pass_fd) = read_user_val::<i32>(hdr.msg_control + 16 + j * 4) {
+                        if let Some(hid) = crate::vfs::export_handle_for_fd(pass_fd as u64) {
+                            rights.push(hid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    crate::ipc::unix_send(sock_id, &payload, rights)
+}
+
+fn handle_recvmsg(fd: u64, msg_ptr: u64) -> i64 {
+    let Some((sock_id, nonblock)) = crate::vfs::unix_sock_id_for_fd(fd) else {
+        return -88;
+    };
+    let Ok(mut hdr) = read_user_val::<UserMsgHdr>(msg_ptr) else {
+        return -14;
+    };
+
+    let mut total_cap = 0usize;
+    let mut iovs = alloc::vec::Vec::new();
+    for i in 0..hdr.msg_iovlen.min(64) {
+        let Ok(iov) = read_user_val::<IoVec>(hdr.msg_iov + i * 16) else {
+            return -14;
+        };
+        total_cap = total_cap.saturating_add(iov.len.min(65536) as usize);
+        iovs.push(iov);
+    }
+
+    let msg = loop {
+        match crate::ipc::unix_try_recv(sock_id, total_cap.max(1)) {
+            Ok(Some(m)) => break m,
+            Ok(None) => {
+                if nonblock {
+                    return -11;
+                }
+                crate::sched::yield_now();
+            }
+            Err(e) => return e,
+        }
+    };
+
+    let mut copied = 0usize;
+    for iov in &iovs {
+        if copied >= msg.data.len() {
+            break;
+        }
+        let chunk = (msg.data.len() - copied).min(iov.len as usize);
+        if chunk > 0 {
+            if let Err(e) = copy_to_user(iov.base, &msg.data[copied..copied + chunk]) {
+                return e;
+            }
+            copied += chunk;
+        }
+    }
+
+    if hdr.msg_control != 0 && hdr.msg_controllen >= 16 && !msg.rights_handles.is_empty() {
+        let max_fds = ((hdr.msg_controllen - 16) / 4) as usize;
+        let mut installed = 0usize;
+        for &hid in msg.rights_handles.iter().take(max_fds) {
+            let new_fd = crate::vfs::install_handle_as_fd(hid);
+            if new_fd >= 0 {
+                let _ = write_user_val(
+                    hdr.msg_control + 16 + (installed as u64) * 4,
+                    &(new_fd as i32),
+                );
+                installed += 1;
+            }
+        }
+        if installed > 0 {
+            let cm = UserCMsgHdr {
+                cmsg_len: 16 + (installed as u64) * 4,
+                cmsg_level: 1,
+                cmsg_type: 1,
+            };
+            let _ = write_user_val(hdr.msg_control, &cm);
+            hdr.msg_controllen = (cm.cmsg_len + 7) & !7;
+        } else {
+            hdr.msg_controllen = 0;
+        }
+    } else {
+        hdr.msg_controllen = 0;
+    }
+    hdr.msg_flags = 0;
+    let _ = write_user_val(msg_ptr, &hdr);
+
+    copied as i64
 }

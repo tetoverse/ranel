@@ -91,6 +91,23 @@ enum HandleKind {
     InputEvent {
         nonblock: bool,
     },
+    MemFd {
+        shm_id: u64,
+        offset: usize,
+    },
+    TimerFd {
+        interval_ms: u64,
+        next_expire_ms: u64,
+        nonblock: bool,
+    },
+    SignalFd {
+        mask: u64,
+        nonblock: bool,
+    },
+    UnixSocket {
+        sock_id: u64,
+        nonblock: bool,
+    },
 }
 
 struct Handle {
@@ -191,6 +208,9 @@ impl VfsState {
                                     self.total_file_bytes.saturating_sub(p.buf.len() as u64);
                             }
                         }
+                    }
+                    HandleKind::UnixSocket { sock_id, .. } => {
+                        crate::ipc::unix_close(sock_id);
                     }
                     _ => {}
                 }
@@ -360,6 +380,26 @@ impl VfsState {
                     0
                 }
             }
+            HandleKind::MemFd { .. } => POLLIN | POLLOUT,
+            HandleKind::TimerFd { next_expire_ms, .. } => {
+                if *next_expire_ms > 0 && crate::timer::elapsed_ms() >= *next_expire_ms {
+                    POLLIN
+                } else {
+                    0
+                }
+            }
+            HandleKind::SignalFd { .. } => 0,
+            HandleKind::UnixSocket { sock_id, .. } => {
+                let (r, w) = crate::ipc::unix_poll_ready(*sock_id);
+                let mut m = 0;
+                if r {
+                    m |= POLLIN;
+                }
+                if w {
+                    m |= POLLOUT;
+                }
+                m
+            }
         };
         Some(mask)
     }
@@ -374,6 +414,7 @@ pub fn init(ram_limit_bytes: u64) {
     vfs.dirs.insert(String::from("/"));
     vfs.dirs.insert(String::from("/tmp"));
     vfs.dirs.insert(String::from("/dev"));
+    vfs.dirs.insert(String::from("/dev/shm"));
     vfs.dirs.insert(String::from("/dev/input"));
     vfs.cwd = String::from("/");
     vfs.handles.clear();
@@ -762,6 +803,10 @@ pub fn read(fd: u64, dst: &mut [u8]) -> i64 {
         Pipe(u64),
         EventFd(u64, bool),
         InputEvent { nonblock: bool },
+        MemFd(u64, usize),
+        TimerFd(u64, u64, bool),
+        SignalFd,
+        UnixSocket(u64, bool),
         IsDir,
         Invalid,
     }
@@ -779,6 +824,16 @@ pub fn read(fd: u64, dst: &mut [u8]) -> i64 {
         Some(HandleKind::InputEvent { nonblock }) => ReadAction::InputEvent {
             nonblock: *nonblock,
         },
+        Some(HandleKind::MemFd { shm_id, offset }) => ReadAction::MemFd(*shm_id, *offset),
+        Some(HandleKind::TimerFd {
+            interval_ms,
+            next_expire_ms,
+            nonblock,
+        }) => ReadAction::TimerFd(*interval_ms, *next_expire_ms, *nonblock),
+        Some(HandleKind::SignalFd { .. }) => ReadAction::SignalFd,
+        Some(HandleKind::UnixSocket { sock_id, nonblock }) => {
+            ReadAction::UnixSocket(*sock_id, *nonblock)
+        }
         Some(HandleKind::Directory { .. }) => ReadAction::IsDir,
         _ => ReadAction::Invalid,
     };
@@ -863,6 +918,89 @@ pub fn read(fd: u64, dst: &mut [u8]) -> i64 {
                 x86_64::instructions::interrupts::disable();
             }
         }
+        ReadAction::MemFd(shm_id, offset) => {
+            let n = crate::ipc::shm_read(shm_id, offset, dst);
+            if let Some(h) = vfs.handles.get_mut(&hid) {
+                if let HandleKind::MemFd { offset: ref mut off, .. } = h.kind {
+                    *off += n;
+                }
+            }
+            n as i64
+        }
+        ReadAction::TimerFd(interval_ms, next_expire_ms, nonblock) => {
+            if dst.len() < 8 {
+                return EINVAL;
+            }
+            if next_expire_ms == 0 {
+                return EAGAIN;
+            }
+            let now = crate::timer::elapsed_ms();
+            if now < next_expire_ms {
+                if nonblock {
+                    return EAGAIN;
+                }
+                drop(vfs);
+                crate::sched::sleep_ticks(next_expire_ms - now);
+                let mut vfs2 = VFS.lock();
+                if let Some(h) = vfs2.handles.get_mut(&hid) {
+                    if let HandleKind::TimerFd {
+                        interval_ms: iv,
+                        next_expire_ms: ref mut ne,
+                        ..
+                    } = h.kind
+                    {
+                        *ne = if iv > 0 {
+                            crate::timer::elapsed_ms().saturating_add(iv)
+                        } else {
+                            0
+                        };
+                    }
+                }
+                dst[..8].copy_from_slice(&1u64.to_le_bytes());
+                return 8;
+            }
+            let expirations = if interval_ms > 0 {
+                1 + (now - next_expire_ms) / interval_ms
+            } else {
+                1
+            };
+            if let Some(h) = vfs.handles.get_mut(&hid) {
+                if let HandleKind::TimerFd {
+                    interval_ms: iv,
+                    next_expire_ms: ref mut ne,
+                    ..
+                } = h.kind
+                {
+                    *ne = if iv > 0 {
+                        now.saturating_add(iv)
+                    } else {
+                        0
+                    };
+                }
+            }
+            dst[..8].copy_from_slice(&expirations.to_le_bytes());
+            8
+        }
+        ReadAction::SignalFd => EAGAIN,
+        ReadAction::UnixSocket(sock_id, nonblock) => {
+            drop(vfs);
+            loop {
+                match crate::ipc::unix_try_recv(sock_id, dst.len()) {
+                    Ok(Some(msg)) => {
+                        let n = msg.data.len().min(dst.len());
+                        dst[..n].copy_from_slice(&msg.data[..n]);
+                        return n as i64;
+                    }
+                    Ok(None) => {
+                        if nonblock {
+                            return EAGAIN;
+                        }
+                        crate::sched::yield_now();
+                    }
+                    Err(e) => return e,
+                }
+            }
+        }
         ReadAction::Invalid => EBADF,
     }
 }
@@ -878,6 +1016,8 @@ pub fn write(fd: u64, src: &[u8]) -> i64 {
         File(String, usize, bool, bool),
         Pipe(u64),
         EventFd,
+        MemFd(u64, usize),
+        UnixSocket(u64),
         Invalid,
     }
 
@@ -892,6 +1032,8 @@ pub fn write(fd: u64, src: &[u8]) -> i64 {
         }) => WriteAction::File(path.clone(), *offset, *writable, *append),
         Some(HandleKind::PipeWrite { pipe_id }) => WriteAction::Pipe(*pipe_id),
         Some(HandleKind::EventFd { .. }) => WriteAction::EventFd,
+        Some(HandleKind::MemFd { shm_id, offset }) => WriteAction::MemFd(*shm_id, *offset),
+        Some(HandleKind::UnixSocket { sock_id, .. }) => WriteAction::UnixSocket(*sock_id),
         _ => WriteAction::Invalid,
     };
 
@@ -973,6 +1115,19 @@ pub fn write(fd: u64, src: &[u8]) -> i64 {
                 }
             }
             8
+        }
+        WriteAction::MemFd(shm_id, offset) => {
+            let n = crate::ipc::shm_write(shm_id, offset, src);
+            if let Some(h) = vfs.handles.get_mut(&hid) {
+                if let HandleKind::MemFd { offset: ref mut off, .. } = h.kind {
+                    *off += n;
+                }
+            }
+            n as i64
+        }
+        WriteAction::UnixSocket(sock_id) => {
+            drop(vfs);
+            crate::ipc::unix_send(sock_id, src, Vec::new())
         }
         WriteAction::Invalid => EBADF,
     }
@@ -1072,6 +1227,16 @@ pub fn ftruncate(fd: u64, new_len: u64) -> i64 {
     let Some(&hid) = vfs.fds.get(&fd) else {
         return EBADF;
     };
+    match vfs.handles.get(&hid).map(|h| &h.kind) {
+        Some(HandleKind::MemFd { shm_id, .. }) => {
+            let shm_id = *shm_id;
+            drop(vfs);
+            crate::ipc::shm_resize(shm_id, new_len as usize);
+            return 0;
+        }
+        Some(HandleKind::RegularFile { .. }) => {}
+        _ => return EINVAL,
+    }
     let (path, writable) = match vfs.handles.get(&hid).map(|h| &h.kind) {
         Some(HandleKind::RegularFile { path, writable, .. }) => (path.clone(), *writable),
         _ => return EINVAL,
@@ -1106,6 +1271,29 @@ pub fn lseek(fd: u64, offset: i64, whence: u64) -> i64 {
     let Some(&hid) = vfs.fds.get(&fd) else {
         return EBADF;
     };
+    if let Some(HandleKind::MemFd { shm_id, offset: cur_off }) = vfs.handles.get(&hid).map(|h| &h.kind) {
+        let shm_id = *shm_id;
+        let cur = *cur_off as i64;
+        let file_len = crate::ipc::shm_size(shm_id) as i64;
+        let target = match whence {
+            SEEK_SET => Some(offset),
+            SEEK_CUR => cur.checked_add(offset),
+            SEEK_END => file_len.checked_add(offset),
+            _ => return EINVAL,
+        };
+        let Some(new_pos) = target else {
+            return EINVAL;
+        };
+        if new_pos < 0 {
+            return EINVAL;
+        }
+        if let Some(h) = vfs.handles.get_mut(&hid) {
+            if let HandleKind::MemFd { offset: ref mut off, .. } = h.kind {
+                *off = new_pos as usize;
+            }
+        }
+        return new_pos;
+    }
     let (path, cur) = match vfs.handles.get(&hid).map(|h| &h.kind) {
         Some(HandleKind::RegularFile { path, offset, .. }) => (path.clone(), *offset as i64),
         _ => return ESPIPE,
@@ -1289,7 +1477,12 @@ pub fn stat_fd(fd: u64) -> Result<(u32, u64), i64> {
         HandleKind::Framebuffer | HandleKind::InputEvent { .. } => Ok((0o020666, 0)),
         HandleKind::Directory { .. } => Ok((0o040755, 0)),
         HandleKind::PipeRead { .. } | HandleKind::PipeWrite { .. } => Ok((0o010600, 0)),
-        HandleKind::EventFd { .. } | HandleKind::Epoll { .. } => Ok((0o100600, 0)),
+        HandleKind::EventFd { .. }
+        | HandleKind::Epoll { .. }
+        | HandleKind::TimerFd { .. }
+        | HandleKind::SignalFd { .. }
+        | HandleKind::UnixSocket { .. } => Ok((0o100600, 0)),
+        HandleKind::MemFd { shm_id, .. } => Ok((0o100600, crate::ipc::shm_size(*shm_id) as u64)),
         HandleKind::RegularFile { path, .. } => {
             let file = vfs.files.get(path).ok_or(ENOENT)?;
             let mode = if file.readonly { 0o100444 } else { 0o100644 };
@@ -1447,4 +1640,112 @@ pub fn emit_exports() {
             }
         }
     }
+}
+
+pub fn open_memfd(size: usize) -> i64 {
+    let shm_id = crate::ipc::create_shm(None, size);
+    let mut vfs = VFS.lock();
+    let hid = vfs.alloc_handle(HandleKind::MemFd { shm_id, offset: 0 });
+    vfs.alloc_fd(hid, 3) as i64
+}
+
+pub fn memfd_shm_id_for_fd(fd: u64) -> Option<u64> {
+    let vfs = VFS.lock();
+    let hid = *vfs.fds.get(&fd)?;
+    match vfs.handles.get(&hid).map(|h| &h.kind) {
+        Some(HandleKind::MemFd { shm_id, .. }) => Some(*shm_id),
+        _ => None,
+    }
+}
+
+pub fn open_timerfd(nonblock: bool) -> i64 {
+    let mut vfs = VFS.lock();
+    let hid = vfs.alloc_handle(HandleKind::TimerFd {
+        interval_ms: 0,
+        next_expire_ms: 0,
+        nonblock,
+    });
+    vfs.alloc_fd(hid, 3) as i64
+}
+
+pub fn set_timerfd(fd: u64, interval_ms: u64, initial_ms: u64) -> i64 {
+    let mut vfs = VFS.lock();
+    let Some(&hid) = vfs.fds.get(&fd) else {
+        return EBADF;
+    };
+    let Some(h) = vfs.handles.get_mut(&hid) else {
+        return EBADF;
+    };
+    let HandleKind::TimerFd {
+        interval_ms: ref mut iv,
+        next_expire_ms: ref mut ne,
+        ..
+    } = h.kind
+    else {
+        return EINVAL;
+    };
+    *iv = interval_ms;
+    *ne = if initial_ms > 0 {
+        crate::timer::elapsed_ms().saturating_add(initial_ms)
+    } else {
+        0
+    };
+    0
+}
+
+pub fn get_timerfd(fd: u64) -> Option<(u64, u64)> {
+    let vfs = VFS.lock();
+    let hid = *vfs.fds.get(&fd)?;
+    match vfs.handles.get(&hid).map(|h| &h.kind) {
+        Some(HandleKind::TimerFd {
+            interval_ms,
+            next_expire_ms,
+            ..
+        }) => {
+            let now = crate::timer::elapsed_ms();
+            let rem = next_expire_ms.saturating_sub(now);
+            Some((*interval_ms, rem))
+        }
+        _ => None,
+    }
+}
+
+pub fn open_signalfd(mask: u64, nonblock: bool) -> i64 {
+    let mut vfs = VFS.lock();
+    let hid = vfs.alloc_handle(HandleKind::SignalFd { mask, nonblock });
+    vfs.alloc_fd(hid, 3) as i64
+}
+
+pub fn open_unix_socket(sock_id: u64, nonblock: bool) -> i64 {
+    let mut vfs = VFS.lock();
+    let hid = vfs.alloc_handle(HandleKind::UnixSocket { sock_id, nonblock });
+    vfs.alloc_fd(hid, 3) as i64
+}
+
+pub fn unix_sock_id_for_fd(fd: u64) -> Option<(u64, bool)> {
+    let vfs = VFS.lock();
+    let hid = *vfs.fds.get(&fd)?;
+    match vfs.handles.get(&hid).map(|h| &h.kind) {
+        Some(HandleKind::UnixSocket { sock_id, nonblock }) => Some((*sock_id, *nonblock)),
+        _ => None,
+    }
+}
+
+pub fn export_handle_for_fd(fd: u64) -> Option<u64> {
+    let mut vfs = VFS.lock();
+    let hid = *vfs.fds.get(&fd)?;
+    if let Some(h) = vfs.handles.get_mut(&hid) {
+        h.refcount += 1;
+        Some(hid)
+    } else {
+        None
+    }
+}
+
+pub fn install_handle_as_fd(hid: u64) -> i64 {
+    let mut vfs = VFS.lock();
+    if !vfs.handles.contains_key(&hid) {
+        return EBADF;
+    }
+    vfs.alloc_fd(hid, 3) as i64
 }

@@ -15,6 +15,7 @@ mod hardening;
 mod input;
 mod inspect;
 mod interrupts;
+mod ipc;
 mod memory;
 mod pe;
 mod qemu;
