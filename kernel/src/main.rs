@@ -232,6 +232,12 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                         &cfg.env,
                     )
                     .expect("failed to initialize Win32 runtime");
+                    win32::set_entry_point(loaded.entry_point);
+                    let start_addr = if loaded.has_boot_callbacks {
+                        win32::WIN32_ENTRY_BOOT_STUB_ADDR
+                    } else {
+                        loaded.entry_point
+                    };
                     let user_rsp = usermode::prepare_windows_stack(
                         &mut mapper,
                         &mut frame_allocator,
@@ -246,7 +252,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                         loaded.imports_resolved
                     );
                     (
-                        loaded.entry_point,
+                        start_addr,
                         user_rsp,
                         loaded.pages_mapped + win32_pages + usermode::USER_STACK_PAGES,
                         loaded.max_vaddr,

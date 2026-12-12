@@ -794,3 +794,28 @@ pub fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
     }
     0
 }
+
+pub fn load_dll_into_runtime(
+    dll_name: &str,
+    bytes: &[u8],
+    is_32bit: bool,
+) -> Result<(u64, u64), &'static str> {
+    let mut guard = RUNTIME.lock();
+    let rt = guard.as_mut().ok_or("sandbox runtime not initialized")?;
+    let remaining = rt.ram_limit_bytes.saturating_sub(rt.guest_mapped_bytes);
+    let (base, entry, pages) = crate::pe::load_dll_runtime(
+        dll_name,
+        bytes,
+        is_32bit,
+        &mut rt.mapper,
+        &mut rt.frame_allocator,
+        rt.phys_mem_offset,
+        remaining,
+    )?;
+    let added = (pages as u64).saturating_mul(4096);
+    rt.guest_mapped_bytes = rt.guest_mapped_bytes.saturating_add(added);
+    if rt.guest_mapped_bytes > rt.peak_mapped_bytes {
+        rt.peak_mapped_bytes = rt.guest_mapped_bytes;
+    }
+    Ok((base, entry))
+}

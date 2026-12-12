@@ -24,6 +24,9 @@ pub const WIN32_SYSCALL_BASE: u64 = 0x10000;
 pub const WIN32_SHIM_BASE: u64 = 0x0000_0000_0800_0000;
 pub const WIN32_SHIM_PAGES: usize = 5; // 1024 slots + page 4 DispatchMessage trampoline
 pub const WIN32_DISPATCH_STUB_ADDR: u64 = WIN32_SHIM_BASE + 4 * 4096;
+pub const WIN32_LOADLIB_A_STUB_ADDR: u64 = WIN32_SHIM_BASE + 4 * 4096 + 0x100;
+pub const WIN32_LOADLIB_W_STUB_ADDR: u64 = WIN32_SHIM_BASE + 4 * 4096 + 0x200;
+pub const WIN32_ENTRY_BOOT_STUB_ADDR: u64 = WIN32_SHIM_BASE + 4 * 4096 + 0x300;
 pub const WIN32_TEB_BASE: u64 = 0x0000_0000_0801_0000;
 pub const WIN32_CMDLINE_BASE: u64 = 0x0000_0000_0802_0000;
 pub const WIN32_CMDLINE_W_BASE: u64 = 0x0000_0000_0802_1000;
@@ -35,11 +38,14 @@ const INVALID_HANDLE_VALUE: i64 = -1;
 const FAKE_PROCESS_HEAP: u64 = 0x0000_0000_5000_0000;
 pub const WIN32_UNSUPPORTED_ID: u32 = 511;
 pub const WIN32_DISPATCH_STUB_ID: u32 = 1024;
+pub const WIN32_LOADLIB_A_STUB_ID: u32 = 1025;
+pub const WIN32_LOADLIB_W_STUB_ID: u32 = 1026;
 const DYNAMIC_STUB_START: u32 = 512;
 const DYNAMIC_STUB_MAX: u32 = 1024;
 
 static LAST_ERROR: AtomicU32 = AtomicU32::new(0);
 static IMAGE_BASE: AtomicU64 = AtomicU64::new(0);
+static ENTRY_POINT: AtomicU64 = AtomicU64::new(0);
 static NEXT_TLS_INDEX: AtomicU32 = AtomicU32::new(0);
 static NEXT_FLS_INDEX: AtomicU32 = AtomicU32::new(0);
 static NEXT_FAKE_HANDLE: AtomicU64 = AtomicU64::new(0x2000_0001);
@@ -55,6 +61,7 @@ static WIN_CWD: Mutex<String> = Mutex::new(String::new());
 pub fn reset_runtime() {
     LAST_ERROR.store(0, Ordering::Relaxed);
     IMAGE_BASE.store(0, Ordering::Relaxed);
+    ENTRY_POINT.store(0, Ordering::Relaxed);
     NEXT_TLS_INDEX.store(0, Ordering::Relaxed);
     NEXT_FLS_INDEX.store(0, Ordering::Relaxed);
     NEXT_FAKE_HANDLE.store(0x2000_0001, Ordering::Relaxed);
@@ -67,11 +74,16 @@ pub fn reset_runtime() {
     *WIN_CWD.lock() = String::from("C:\\");
 }
 
+pub fn set_entry_point(entry: u64) {
+    ENTRY_POINT.store(entry, Ordering::Relaxed);
+}
+
 pub fn shim_addr_for_id(id: u32) -> u64 {
-    if id == WIN32_DISPATCH_STUB_ID {
-        WIN32_DISPATCH_STUB_ADDR
-    } else {
-        WIN32_SHIM_BASE + (id as u64) * 16
+    match id {
+        WIN32_DISPATCH_STUB_ID => WIN32_DISPATCH_STUB_ADDR,
+        WIN32_LOADLIB_A_STUB_ID => WIN32_LOADLIB_A_STUB_ADDR,
+        WIN32_LOADLIB_W_STUB_ID => WIN32_LOADLIB_W_STUB_ADDR,
+        _ => WIN32_SHIM_BASE + (id as u64) * 16,
     }
 }
 
@@ -141,8 +153,8 @@ pub fn resolve_import(dll_name: &str, func_name: &str) -> u32 {
             "GetCommandLineW" => 52,
             "GetModuleHandleW" => 53,
             "GetModuleHandleExW" => 54,
-            "LoadLibraryA" => 55,
-            "LoadLibraryW" | "LoadLibraryExW" => 56,
+            "LoadLibraryA" => WIN32_LOADLIB_A_STUB_ID,
+            "LoadLibraryW" | "LoadLibraryExW" => WIN32_LOADLIB_W_STUB_ID,
             "FreeLibrary" => 57,
             "GetEnvironmentStrings" => 58,
             "GetEnvironmentStringsW" => 59,
@@ -210,7 +222,10 @@ pub fn resolve_import(dll_name: &str, func_name: &str) -> u32 {
             "CreateRemoteThread" => 115,
             "VirtualAllocEx" => 116,
             "VirtualProtectEx" => 117,
-            "RtlCaptureContext" | "RtlLookupFunctionEntry" | "RtlVirtualUnwind" => 118,
+            "RtlCaptureContext" | "RtlVirtualUnwind" => 118,
+            "RtlLookupFunctionEntry" => 124,
+            "RtlAddFunctionTable" => 125,
+            "RtlDeleteFunctionTable" => 126,
             "GetStringTypeW" => 119,
             "LCMapStringW" | "LCMapStringEx" => 120,
             "FindFirstFileW" | "FindNextFileW" => 121,
@@ -230,7 +245,10 @@ pub fn resolve_import(dll_name: &str, func_name: &str) -> u32 {
             "NtWriteFile" => 135,
             "NtReadFile" => 136,
             "NtQueryVolumeInformationFile" => 137,
-            "RtlCaptureContext" | "RtlLookupFunctionEntry" | "RtlVirtualUnwind" => 118,
+            "RtlCaptureContext" | "RtlVirtualUnwind" => 118,
+            "RtlLookupFunctionEntry" => 124,
+            "RtlAddFunctionTable" => 125,
+            "RtlDeleteFunctionTable" => 126,
             _ => WIN32_UNSUPPORTED_ID,
         }
     } else if dll.starts_with("bcrypt") {
@@ -476,6 +494,74 @@ pub fn setup_runtime(
                     (shim_virt + dispatch_code.len() as u64).as_mut_ptr::<u8>(),
                     dispatch_tail.len(),
                 );
+            }
+
+            // Ring 3 LoadLibraryA (+0x100) and LoadLibraryW (+0x200) trampolines:
+            // invokes kernel LoadLibrary, then runs DllMain(hMod, 1, NULL) if gs:[0xF8] != 0
+            for (stub_off, syscall_id) in [(0x100u64, 55u32), (0x200u64, 56u32)] {
+                let nr = (WIN32_SYSCALL_BASE as u32 + syscall_id).to_le_bytes();
+                let mut code = Vec::new();
+                code.extend_from_slice(&[0x49, 0x89, 0xCA]); // mov r10, rcx
+                code.extend_from_slice(&[0xB8, nr[0], nr[1], nr[2], nr[3]]); // mov eax, id
+                code.extend_from_slice(&[0x0F, 0x05]); // syscall
+                // mov r11, qword ptr gs:[0xF8]
+                code.extend_from_slice(&[0x65, 0x4C, 0x8B, 0x1C, 0x25, 0xF8, 0x00, 0x00, 0x00]);
+                code.extend_from_slice(&[0x4D, 0x85, 0xDB]); // test r11, r11
+                let jz_off = code.len();
+                code.extend_from_slice(&[0x74, 0x00]); // jz done
+                code.push(0x50); // push rax
+                code.extend_from_slice(&[0x48, 0x89, 0xC1]); // mov rcx, rax
+                code.extend_from_slice(&[0xBA, 0x01, 0x00, 0x00, 0x00]); // mov edx, 1
+                code.extend_from_slice(&[0x45, 0x31, 0xC0]); // xor r8d, r8d
+                code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x20]); // sub rsp, 0x20
+                code.extend_from_slice(&[0x41, 0xFF, 0xD3]); // call r11
+                code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x20]); // add rsp, 0x20
+                code.push(0x58); // pop rax
+                let done_off = code.len();
+                code[jz_off + 1] = (done_off - (jz_off + 2)) as u8;
+                code.push(0xC3); // ret
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        code.as_ptr(),
+                        (shim_virt + stub_off).as_mut_ptr::<u8>(),
+                        code.len(),
+                    );
+                }
+            }
+
+            // Ring 3 boot callback trampoline (+0x300):
+            // drains static DLL DllMain(hMod, 1, NULL) + TLS callbacks before jumping to main entry
+            {
+                let nr = (WIN32_SYSCALL_BASE as u32 + 226u32).to_le_bytes();
+                let mut boot = Vec::new();
+                boot.extend_from_slice(&[0xB8, nr[0], nr[1], nr[2], nr[3]]); // mov eax, 0x100E2
+                boot.extend_from_slice(&[0x0F, 0x05]); // syscall
+                boot.extend_from_slice(&[0x48, 0x85, 0xC0]); // test rax, rax
+                let jz_off = boot.len();
+                boot.extend_from_slice(&[0x74, 0x00]); // jz done
+                // mov rcx, qword ptr gs:[0xE8]
+                boot.extend_from_slice(&[0x65, 0x48, 0x8B, 0x0C, 0x25, 0xE8, 0x00, 0x00, 0x00]);
+                // mov edx, dword ptr gs:[0xF0]
+                boot.extend_from_slice(&[0x65, 0x8B, 0x14, 0x25, 0xF0, 0x00, 0x00, 0x00]);
+                boot.extend_from_slice(&[0x45, 0x31, 0xC0]); // xor r8d, r8d
+                boot.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]); // sub rsp, 0x28
+                boot.extend_from_slice(&[0xFF, 0xD0]); // call rax
+                boot.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28]); // add rsp, 0x28
+                let jmp_off = boot.len();
+                let rel_back = -((jmp_off + 2) as isize) as i8 as u8;
+                boot.extend_from_slice(&[0xEB, rel_back]); // jmp loop
+                let done_off = boot.len();
+                boot[jz_off + 1] = (done_off - (jz_off + 2)) as u8;
+                // mov rax, qword ptr gs:[0xE0]
+                boot.extend_from_slice(&[0x65, 0x48, 0x8B, 0x04, 0x25, 0xE0, 0x00, 0x00, 0x00]);
+                boot.extend_from_slice(&[0xFF, 0xE0]); // jmp rax
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        boot.as_ptr(),
+                        (shim_virt + 0x300).as_mut_ptr::<u8>(),
+                        boot.len(),
+                    );
+                }
             }
         }
     }
@@ -1032,6 +1118,9 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
                     read_user_utf16(arg1, 256)
                 };
                 if let Ok(n) = name {
+                    if let Some(real_base) = crate::pe::find_module_by_name(&n) {
+                        return real_base as i64;
+                    }
                     let h = NEXT_FAKE_HANDLE.fetch_add(1, Ordering::Relaxed);
                     LOADED_MODULES.lock().insert(h, n);
                     h as i64
@@ -1050,16 +1139,42 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
         }
         // LoadLibraryA / LoadLibraryW / LoadLibraryExW
         55 | 56 => {
+            let _ = write_user_val(WIN32_TEB_BASE + 0xF8, &0u64);
             let name = if id == 55 {
                 read_user_cstr(arg1, 256)
             } else {
                 read_user_utf16(arg1, 256)
             };
             if let Ok(n) = name {
+                if let Some(real_base) = crate::pe::find_module_by_name(&n) {
+                    return real_base as i64;
+                }
+                if let Some((_matched_path, dll_bytes)) = crate::pe::find_dll_in_vfs(&n) {
+                    if crate::pe::detect_pe_bitness(&dll_bytes) == Some(false) {
+                        match crate::sandbox::load_dll_into_runtime(&n, &dll_bytes, false) {
+                            Ok((dll_base, dll_entry)) => {
+                                serial_println!(
+                                    "[ranel] loaded PE32+ DLL '{}' at {:#x} (entry={:#x})",
+                                    n,
+                                    dll_base,
+                                    dll_entry
+                                );
+                                if dll_entry != 0 {
+                                    let _ = write_user_val(WIN32_TEB_BASE + 0xF8, &dll_entry);
+                                }
+                                return dll_base as i64;
+                            }
+                            Err(e) => {
+                                serial_println!("[ranel] failed to load DLL '{}': {}", n, e);
+                            }
+                        }
+                    }
+                }
                 let h = NEXT_FAKE_HANDLE.fetch_add(1, Ordering::Relaxed);
                 LOADED_MODULES.lock().insert(h, n);
                 h as i64
             } else {
+                LAST_ERROR.store(126, Ordering::Relaxed);
                 0
             }
         }
@@ -1067,15 +1182,30 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
         57 => 1,
         // GetProcAddress
         23 => {
-            let Ok(name) = read_user_cstr(arg2, 256) else {
-                return 0;
+            let (name_opt, ord_opt) = if arg2 <= 0xFFFF {
+                (None, Some(arg2 as u16))
+            } else {
+                let Ok(n) = read_user_cstr(arg2, 256) else {
+                    return 0;
+                };
+                (Some(n), None)
+            };
+            if let Some(va) =
+                crate::pe::lookup_module_export(arg1, name_opt.as_deref(), ord_opt)
+            {
+                return va as i64;
+            }
+            let sym = if let Some(n) = name_opt {
+                n
+            } else {
+                format!("#{}", ord_opt.unwrap_or(0))
             };
             let dll = LOADED_MODULES
                 .lock()
                 .get(&arg1)
                 .cloned()
                 .unwrap_or_else(|| String::from("kernel32.dll"));
-            let func_id = resolve_or_stub(&dll, &name);
+            let func_id = resolve_or_stub(&dll, &sym);
             if func_id == WIN32_UNSUPPORTED_ID {
                 0
             } else {
@@ -1536,6 +1666,27 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
             }
             0
         }
+        // RtlLookupFunctionEntry(ControlPc, ImageBase, HistoryTable)
+        124 => {
+            if let Some((img_base, fn_entry)) = crate::pe::lookup_pdata_entry(arg1) {
+                if arg2 != 0 {
+                    let _ = write_user_val(arg2, &img_base);
+                }
+                fn_entry as i64
+            } else {
+                if arg2 != 0 {
+                    let _ = write_user_val(arg2, &0u64);
+                }
+                0
+            }
+        }
+        // RtlAddFunctionTable(FunctionTable, EntryCount, BaseAddress)
+        125 => {
+            crate::pe::add_dynamic_function_table(arg1, arg2 as u32, arg3);
+            1
+        }
+        // RtlDeleteFunctionTable
+        126 => 1,
         // ntdll
         130 | 131 => {
             if id == 131 && arg2 == 7 {
@@ -2048,6 +2199,18 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
                 return 0;
             };
             crate::wingui::wndproc_for_hwnd(hwnd) as i64
+        }
+        // Internal PopNextBootCallback helper for Ring 3 static DLL DllMain / TLS trampoline
+        226 => {
+            if let Some(cb) = crate::pe::pop_next_boot_callback() {
+                let _ = write_user_val(WIN32_TEB_BASE + 0xE8, &cb.hmod);
+                let _ = write_user_val(WIN32_TEB_BASE + 0xF0, &(cb.reason as u64));
+                cb.target as i64
+            } else {
+                let ep = ENTRY_POINT.load(Ordering::Relaxed);
+                let _ = write_user_val(WIN32_TEB_BASE + 0xE0, &ep);
+                0
+            }
         }
         // gdi32
         230 => crate::wingui::create_solid_brush(arg1 as u32) as i64,
