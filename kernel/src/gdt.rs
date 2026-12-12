@@ -21,15 +21,16 @@ pub fn ring0_stack_top() -> u64 {
     start + core::mem::size_of::<Ring0Stack>() as u64
 }
 
-static TSS: Lazy<TaskStateSegment> = Lazy::new(|| {
-    let mut tss = TaskStateSegment::new();
-    tss.privilege_stack_table[0] = VirtAddr::new(ring0_stack_top());
-    tss.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] = {
-        let stack_start = VirtAddr::from_ptr(core::ptr::addr_of!(DOUBLE_FAULT_STACK));
-        stack_start + core::mem::size_of::<Stack>() as u64
-    };
+static mut TSS: TaskStateSegment = {
+    let tss = TaskStateSegment::new();
     tss
-});
+};
+
+pub fn set_ring0_stack(top: u64) {
+    unsafe {
+        TSS.privilege_stack_table[0] = VirtAddr::new(top);
+    }
+}
 
 struct Selectors {
     kernel_code: SegmentSelector,
@@ -42,12 +43,19 @@ struct Selectors {
 }
 
 static GDT: Lazy<(GlobalDescriptorTable<16>, Selectors)> = Lazy::new(|| {
+    unsafe {
+        TSS.privilege_stack_table[0] = VirtAddr::new(ring0_stack_top());
+        TSS.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] = {
+            let stack_start = VirtAddr::from_ptr(core::ptr::addr_of!(DOUBLE_FAULT_STACK));
+            stack_start + core::mem::size_of::<Stack>() as u64
+        };
+    }
     let mut gdt = GlobalDescriptorTable::empty();
     let kernel_code = gdt.append(Descriptor::kernel_code_segment());
     let kernel_data = gdt.append(Descriptor::kernel_data_segment());
     let user_data = gdt.append(Descriptor::user_data_segment());
     let user_code = gdt.append(Descriptor::user_code_segment());
-    let tss_selector = gdt.append(Descriptor::tss_segment(&TSS));
+    let tss_selector = unsafe { gdt.append(Descriptor::tss_segment(&*core::ptr::addr_of!(TSS))) };
     let user_code32 = gdt.append(Descriptor::UserSegment(0x00CF_FA00_0000_FFFF));
     let user_teb32 = gdt.append(Descriptor::UserSegment(0x0840_F201_0000_0FFF));
     (

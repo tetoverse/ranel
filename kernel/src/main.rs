@@ -19,6 +19,7 @@ mod memory;
 mod pe;
 mod qemu;
 mod sandbox;
+mod sched;
 mod serial;
 mod signal;
 mod smp;
@@ -335,6 +336,12 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                 max_vaddr,
             );
             timer::arm_timeout(cfg.timeout_ms);
+            {
+                let (cr3_frame, _) = x86_64::registers::control::Cr3::read();
+                let fs_base = unsafe { x86_64::registers::model_specific::Msr::new(0xC000_0100).read() };
+                let gs_base = unsafe { x86_64::registers::model_specific::Msr::new(0xC000_0101).read() };
+                sched::init(cr3_frame.start_address().as_u64(), fs_base, gs_base);
+            }
             serial_println!("---RANEL-GUEST-START---");
             unsafe {
                 if is_compat32 {

@@ -96,6 +96,10 @@ pub fn arm_timeout(timeout_ms: u64) {
     TIMEOUT_TICKS.store(ticks, Ordering::Relaxed);
 }
 
+pub fn current_ticks() -> u64 {
+    TICKS.load(Ordering::Relaxed)
+}
+
 pub fn elapsed_ms() -> u64 {
     TICKS.load(Ordering::Relaxed) * TICK_MS_ATOMIC.load(Ordering::Relaxed)
 }
@@ -129,6 +133,7 @@ pub fn on_tick() {
     if (ticks & 3) == 0 {
         crate::input::poll_ps2();
     }
+    crate::sched::on_timer_tick(ticks);
     let limit = TIMEOUT_TICKS.load(Ordering::Relaxed);
     if limit > 0 && ticks >= limit {
         serial_println!(

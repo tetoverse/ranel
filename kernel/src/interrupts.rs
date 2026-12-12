@@ -1,3 +1,4 @@
+use core::arch::global_asm;
 use spin::Lazy;
 use x86_64::registers::control::Cr2;
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
@@ -21,7 +22,11 @@ static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
         .set_handler_fn(general_protection_fault_handler);
     idt.divide_error.set_handler_fn(divide_error_handler);
     idt.invalid_opcode.set_handler_fn(invalid_opcode_handler);
-    idt[timer::TIMER_VECTOR].set_handler_fn(timer_interrupt_handler);
+    unsafe {
+        idt[timer::TIMER_VECTOR].set_handler_addr(VirtAddr::new(
+            timer_irq_entry as *const () as u64,
+        ));
+    }
     unsafe {
         idt[crate::wow64::WOW64_SYSCALL_VECTOR]
             .set_handler_addr(VirtAddr::new(
@@ -36,8 +41,56 @@ pub fn init_idt() {
     IDT.load();
 }
 
-extern "x86-interrupt" fn timer_interrupt_handler(_stack_frame: InterruptStackFrame) {
+global_asm!(
+    r#"
+.global timer_irq_entry
+timer_irq_entry:
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbx
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rdi, [rsp + 16 * 8]
+    call timer_irq_rust
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rbx
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    iretq
+"#
+);
+
+extern "C" {
+    fn timer_irq_entry();
+}
+
+#[no_mangle]
+extern "C" fn timer_irq_rust(cs: u64) {
     timer::on_tick();
+    if (cs & 3) == 3 && crate::sched::should_preempt() {
+        crate::sched::yield_now();
+    }
 }
 
 extern "x86-interrupt" fn breakpoint_handler(stack_frame: InterruptStackFrame) {

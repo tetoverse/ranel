@@ -239,6 +239,12 @@ unsafe extern "C" {
     fn syscall_entry();
 }
 
+pub fn set_kernel_syscall_rsp(top: u64) {
+    unsafe {
+        KERNEL_SYSCALL_RSP = top & !0xFu64;
+    }
+}
+
 pub fn init() {
     unsafe {
         KERNEL_SYSCALL_RSP = gdt::ring0_stack_top() & !0xFu64;
