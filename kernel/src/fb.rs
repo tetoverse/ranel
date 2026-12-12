@@ -60,12 +60,28 @@ pub fn set_screenshot_enabled(enabled: bool) {
 }
 
 #[inline]
+fn encode_pixel_u32(is_bgr: bool, rgb: u32) -> u32 {
+    let r = (rgb >> 16) & 0xFF;
+    let g = (rgb >> 8) & 0xFF;
+    let b = rgb & 0xFF;
+    if is_bgr {
+        0xFF00_0000 | (r << 16) | (g << 8) | b
+    } else {
+        0xFF00_0000 | (b << 16) | (g << 8) | r
+    }
+}
+
+#[inline]
 unsafe fn write_pixel_raw(fb: &FbInfo, x: u32, y: u32, rgb: u32) {
     let off = ((y as usize) * (fb.stride as usize) + (x as usize)) * (fb.bpp as usize);
     if off + (fb.bpp as usize) > fb.byte_len {
         return;
     }
     let ptr = (fb.virt_addr as *mut u8).add(off);
+    if fb.bpp == 4 {
+        unsafe { core::ptr::write_unaligned(ptr as *mut u32, encode_pixel_u32(fb.is_bgr, rgb)) };
+        return;
+    }
     let r = ((rgb >> 16) & 0xFF) as u8;
     let g = ((rgb >> 8) & 0xFF) as u8;
     let b = (rgb & 0xFF) as u8;
@@ -74,18 +90,12 @@ unsafe fn write_pixel_raw(fb: &FbInfo, x: u32, y: u32, rgb: u32) {
             *ptr = b;
             *ptr.add(1) = g;
             *ptr.add(2) = r;
-            if fb.bpp == 4 {
-                *ptr.add(3) = 0xFF;
-            }
         }
     } else {
         unsafe {
             *ptr = r;
             *ptr.add(1) = g;
             *ptr.add(2) = b;
-            if fb.bpp == 4 {
-                *ptr.add(3) = 0xFF;
-            }
         }
     }
 }
@@ -119,10 +129,7 @@ pub fn put_pixel(x: i32, y: i32, rgb: u32) {
     unsafe { write_pixel_raw(&fb, x as u32, y as u32, rgb) };
 }
 
-pub fn fill_rect(x: i32, y: i32, w: i32, h: i32, rgb: u32) {
-    let Some(fb) = info() else {
-        return;
-    };
+fn fill_rect_fb(fb: &FbInfo, x: i32, y: i32, w: i32, h: i32, rgb: u32) {
     if w <= 0 || h <= 0 {
         return;
     }
@@ -133,23 +140,64 @@ pub fn fill_rect(x: i32, y: i32, w: i32, h: i32, rgb: u32) {
     if x0 >= x1 || y0 >= y1 {
         return;
     }
-    for px in x0..x1 {
-        unsafe { write_pixel_raw(&fb, px, y0, rgb) };
-    }
-    let row_bytes = ((x1 - x0) as usize) * (fb.bpp as usize);
-    let stride_bytes = (fb.stride as usize) * (fb.bpp as usize);
-    let x_off = (x0 as usize) * (fb.bpp as usize);
-    let first_row_off = (y0 as usize) * stride_bytes + x_off;
-    for py in (y0 + 1)..y1 {
-        let dst_off = (py as usize) * stride_bytes + x_off;
-        if dst_off + row_bytes <= fb.byte_len {
-            unsafe {
-                let src = (fb.virt_addr as *const u8).add(first_row_off);
-                let dst = (fb.virt_addr as *mut u8).add(dst_off);
-                core::ptr::copy_nonoverlapping(src, dst, row_bytes);
+    let cols = (x1 - x0) as usize;
+    let bpp = fb.bpp as usize;
+    let stride_bytes = (fb.stride as usize) * bpp;
+    let x_off = (x0 as usize) * bpp;
+
+    if bpp == 4 {
+        let px32 = encode_pixel_u32(fb.is_bgr, rgb);
+        for py in y0..y1 {
+            let off = (py as usize) * stride_bytes + x_off;
+            if off + cols * 4 <= fb.byte_len {
+                unsafe {
+                    let row_ptr = (fb.virt_addr as *mut u8).add(off) as *mut u32;
+                    for i in 0..cols {
+                        core::ptr::write_unaligned(row_ptr.add(i), px32);
+                    }
+                }
             }
         }
+        return;
     }
+
+    let r = ((rgb >> 16) & 0xFF) as u8;
+    let g = ((rgb >> 8) & 0xFF) as u8;
+    let b = (rgb & 0xFF) as u8;
+    let p = if fb.is_bgr { [b, g, r] } else { [r, g, b] };
+    let row_bytes = cols * bpp;
+    if bpp == 3 && row_bytes <= 4096 {
+        let mut row_buf = [0u8; 4096];
+        for i in 0..cols {
+            let o = i * 3;
+            row_buf[o] = p[0];
+            row_buf[o + 1] = p[1];
+            row_buf[o + 2] = p[2];
+        }
+        for py in y0..y1 {
+            let dst_off = (py as usize) * stride_bytes + x_off;
+            if dst_off + row_bytes <= fb.byte_len {
+                unsafe {
+                    let dst = (fb.virt_addr as *mut u8).add(dst_off);
+                    core::ptr::copy_nonoverlapping(row_buf.as_ptr(), dst, row_bytes);
+                }
+            }
+        }
+        return;
+    }
+
+    for py in y0..y1 {
+        for px in x0..x1 {
+            unsafe { write_pixel_raw(fb, px, py, rgb) };
+        }
+    }
+}
+
+pub fn fill_rect(x: i32, y: i32, w: i32, h: i32, rgb: u32) {
+    let Some(fb) = info() else {
+        return;
+    };
+    fill_rect_fb(&fb, x, y, w, h, rgb);
 }
 
 pub fn draw_rect_outline(x: i32, y: i32, w: i32, h: i32, rgb: u32) {
@@ -286,6 +334,9 @@ const FONT_8X8: [[u8; 8]; 96] = [
 ];
 
 pub fn draw_text(x: i32, y: i32, text: &str, fg_rgb: u32, scale: i32) {
+    let Some(fb) = info() else {
+        return;
+    };
     let sc = scale.max(1);
     let mut cx = x;
     let mut cy = y;
@@ -304,7 +355,8 @@ pub fn draw_text(x: i32, y: i32, text: &str, fg_rgb: u32, scale: i32) {
         for (row, &bits) in glyph.iter().enumerate() {
             for col in 0..8 {
                 if (bits & (1 << col)) != 0 {
-                    fill_rect(
+                    fill_rect_fb(
+                        &fb,
                         cx + (col as i32) * sc,
                         cy + (row as i32) * sc,
                         sc,

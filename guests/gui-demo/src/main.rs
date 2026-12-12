@@ -106,20 +106,39 @@ impl Canvas {
                 }
             }
         } else {
-            unsafe {
-                let base = self.ptr;
-                for px in 0..(x1 - x0) as usize {
-                    let o = first_off + px * bpp;
-                    core::ptr::copy_nonoverlapping(pix.as_ptr(), base.add(o), bpp);
+            let cols = (x1 - x0) as usize;
+            let mut row_buf = [0u8; 4096];
+            if row_bytes <= row_buf.len() {
+                for px in 0..cols {
+                    let o = px * bpp;
+                    row_buf[o..o + bpp].copy_from_slice(&pix[..bpp]);
                 }
-                for py in (y0 + 1)..y1 {
+                for py in y0..y1 {
                     let dst_off = (py as usize) * stride + x_off;
                     if dst_off + row_bytes <= self.len {
-                        core::ptr::copy_nonoverlapping(
-                            base.add(first_off),
-                            base.add(dst_off),
-                            row_bytes,
-                        );
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                row_buf.as_ptr(),
+                                self.ptr.add(dst_off),
+                                row_bytes,
+                            );
+                        }
+                    }
+                }
+            } else {
+                unsafe {
+                    let base = self.ptr;
+                    for py in y0..y1 {
+                        let dst_off = (py as usize) * stride + x_off;
+                        if dst_off + row_bytes <= self.len {
+                            for px in 0..cols {
+                                core::ptr::copy_nonoverlapping(
+                                    pix.as_ptr(),
+                                    base.add(dst_off + px * bpp),
+                                    bpp,
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -278,8 +297,11 @@ fn main() {
                     }
                 }
                 if scene_dirty {
-                    draw_scene_bg(&mut canvas, accent);
-                    canvas.blit_full_bg();
+                    let (wx, wy, ww) = (120, 70, canvas.w - 240);
+                    canvas.fill_rect_buf(true, wx + 2, wy + 2, ww - 4, 38, accent);
+                    canvas.fill_rect_buf(true, wx + ww - 42, wy + 8, 30, 24, 0xEF4444);
+                    canvas.restore_bg_rect(prev_cx - 11, prev_cy - 11, 23, 23);
+                    canvas.restore_bg_rect(wx + 2, wy + 2, ww - 4, 38);
                     canvas.draw_cursor(cx, cy);
                 } else if cursor_dirty {
                     canvas.restore_bg_rect(prev_cx - 11, prev_cy - 11, 23, 23);
