@@ -179,7 +179,19 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             wingui::init();
             winreg::init();
             win32::reset_runtime();
-            audit::init(cfg.audit, if is_pe { "pe32+" } else { "elf64" });
+            pe::reset_modules();
+            let audit_fmt = match pe::detect_pe_bitness(cfg.elf_bytes) {
+                Some(true) => "pe32",
+                Some(false) => "pe32+",
+                None => {
+                    if is_pe {
+                        "pe32+"
+                    } else {
+                        "elf64"
+                    }
+                }
+            };
+            audit::init(cfg.audit, audit_fmt);
             serial_println!(
                 "[ranel] sandbox limits: timeout={} ms, ram={} KiB, policy={}, no_rwx={}, deterministic={}",
                 cfg.timeout_ms,
