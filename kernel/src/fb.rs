@@ -47,6 +47,7 @@ pub fn init(fb_opt: Option<&mut FrameBuffer>, mapper: &OffsetPageTable<'static>)
         is_bgr,
     });
 
+    crate::input::set_bounds(info.width as i32, info.height as i32);
     fill_rect(0, 0, info.width as i32, info.height as i32, 0x121620);
 }
 

@@ -15,6 +15,7 @@ const O_CREAT: u64 = 0o100;
 const O_EXCL: u64 = 0o200;
 const O_TRUNC: u64 = 0o1000;
 const O_APPEND: u64 = 0o2000;
+const O_NONBLOCK: u64 = 0o4000;
 const O_DIRECTORY: u64 = 0o200000;
 
 const AT_FDCWD: i32 = -100;
@@ -87,7 +88,9 @@ enum HandleKind {
         interests: BTreeMap<u64, (u32, u64)>,
     },
     Framebuffer,
-    InputEvent,
+    InputEvent {
+        nonblock: bool,
+    },
 }
 
 struct Handle {
@@ -349,7 +352,7 @@ impl VfsState {
             }
             HandleKind::Epoll { .. } => 0,
             HandleKind::Framebuffer => POLLIN | POLLOUT,
-            HandleKind::InputEvent => {
+            HandleKind::InputEvent { .. } => {
                 crate::input::poll_ps2();
                 if crate::input::has_evdev_events() {
                     POLLIN
@@ -583,7 +586,9 @@ pub fn open_at(dirfd: i32, raw_path: &str, flags: u64) -> i64 {
         return vfs.alloc_fd(hid, 3) as i64;
     }
     if path == "/dev/input/event0" {
-        let hid = vfs.alloc_handle(HandleKind::InputEvent);
+        let hid = vfs.alloc_handle(HandleKind::InputEvent {
+            nonblock: (flags & O_NONBLOCK) != 0,
+        });
         return vfs.alloc_fd(hid, 3) as i64;
     }
 
@@ -756,7 +761,7 @@ pub fn read(fd: u64, dst: &mut [u8]) -> i64 {
         File(String, usize, bool),
         Pipe(u64),
         EventFd(u64, bool),
-        InputEvent,
+        InputEvent { nonblock: bool },
         IsDir,
         Invalid,
     }
@@ -771,7 +776,9 @@ pub fn read(fd: u64, dst: &mut [u8]) -> i64 {
         }) => ReadAction::File(path.clone(), *offset, *readable),
         Some(HandleKind::PipeRead { pipe_id }) => ReadAction::Pipe(*pipe_id),
         Some(HandleKind::EventFd { counter, nonblock }) => ReadAction::EventFd(*counter, *nonblock),
-        Some(HandleKind::InputEvent) => ReadAction::InputEvent,
+        Some(HandleKind::InputEvent { nonblock }) => ReadAction::InputEvent {
+            nonblock: *nonblock,
+        },
         Some(HandleKind::Directory { .. }) => ReadAction::IsDir,
         _ => ReadAction::Invalid,
     };
@@ -841,14 +848,19 @@ pub fn read(fd: u64, dst: &mut [u8]) -> i64 {
             8
         }
         ReadAction::IsDir => EISDIR,
-        ReadAction::InputEvent => {
+        ReadAction::InputEvent { nonblock } => {
             drop(vfs);
-            crate::input::poll_ps2();
-            let n = crate::input::read_evdev_bytes(dst);
-            if n == 0 {
-                EAGAIN
-            } else {
-                n as i64
+            loop {
+                crate::input::poll_ps2();
+                let n = crate::input::read_evdev_bytes(dst);
+                if n > 0 {
+                    return n as i64;
+                }
+                if nonblock {
+                    return EAGAIN;
+                }
+                x86_64::instructions::interrupts::enable_and_hlt();
+                x86_64::instructions::interrupts::disable();
             }
         }
         ReadAction::Invalid => EBADF,
@@ -1274,7 +1286,7 @@ pub fn stat_fd(fd: u64) -> Result<(u32, u64), i64> {
     let h = vfs.handles.get(&hid).ok_or(EBADF)?;
     match &h.kind {
         HandleKind::Stdin | HandleKind::Stdout | HandleKind::Stderr => Ok((0o020666, 0)),
-        HandleKind::Framebuffer | HandleKind::InputEvent => Ok((0o020666, 0)),
+        HandleKind::Framebuffer | HandleKind::InputEvent { .. } => Ok((0o020666, 0)),
         HandleKind::Directory { .. } => Ok((0o040755, 0)),
         HandleKind::PipeRead { .. } | HandleKind::PipeWrite { .. } => Ok((0o010600, 0)),
         HandleKind::EventFd { .. } | HandleKind::Epoll { .. } => Ok((0o100600, 0)),
@@ -1324,7 +1336,7 @@ pub fn is_input_fd(fd: u64) -> bool {
     };
     matches!(
         vfs.handles.get(&hid).map(|h| &h.kind),
-        Some(HandleKind::InputEvent)
+        Some(HandleKind::InputEvent { .. })
     )
 }
 

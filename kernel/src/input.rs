@@ -1,7 +1,16 @@
 use alloc::collections::VecDeque;
 use core::mem::size_of;
+use core::sync::atomic::{AtomicI32, Ordering};
 use spin::Mutex;
 use x86_64::instructions::port::Port;
+
+static MAX_W: AtomicI32 = AtomicI32::new(1279);
+static MAX_H: AtomicI32 = AtomicI32::new(719);
+
+pub fn set_bounds(width: i32, height: i32) {
+    MAX_W.store((width - 1).max(0), Ordering::Relaxed);
+    MAX_H.store((height - 1).max(0), Ordering::Relaxed);
+}
 
 const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
@@ -205,9 +214,8 @@ pub fn poll_ps2() {
         return;
     };
 
-    let (max_w, max_h) = crate::fb::info()
-        .map(|fb| (fb.width as i32 - 1, fb.height as i32 - 1))
-        .unwrap_or((1279, 719));
+    let max_w = MAX_W.load(Ordering::Relaxed);
+    let max_h = MAX_H.load(Ordering::Relaxed);
     let us = crate::timer::elapsed_us();
     let sec = (us / 1_000_000) as i64;
     let usec = (us % 1_000_000) as i64;

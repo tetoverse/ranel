@@ -125,8 +125,10 @@ pub fn send_eoi() {
 
 pub fn on_tick() {
     send_eoi();
-    crate::input::poll_ps2();
     let ticks = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+    if (ticks & 3) == 0 {
+        crate::input::poll_ps2();
+    }
     let limit = TIMEOUT_TICKS.load(Ordering::Relaxed);
     if limit > 0 && ticks >= limit {
         serial_println!(
