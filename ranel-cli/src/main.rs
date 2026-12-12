@@ -54,6 +54,8 @@ enum Mode {
     WasmDemo,
     GuiDemo,
     WinGuiDemo,
+    WinDllDemo,
+    Wow64Demo,
     Snapshot,
     Inspect(PathBuf),
     Run(PathBuf),
@@ -480,6 +482,8 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
                 || arg == "wasm-demo"
                 || arg == "gui-demo"
                 || arg == "win-gui-demo"
+                || arg == "win-dll-demo"
+                || arg == "wow64-demo"
                 || arg == "snapshot"
                 || arg == "inspect"
                 || arg == "run")
@@ -533,6 +537,18 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
                 return Err(format!("unexpected argument: {}", extra));
             }
             Mode::WinGuiDemo
+        }
+        Some("win-dll-demo") => {
+            if let Some(extra) = positional {
+                return Err(format!("unexpected argument: {}", extra));
+            }
+            Mode::WinDllDemo
+        }
+        Some("wow64-demo") => {
+            if let Some(extra) = positional {
+                return Err(format!("unexpected argument: {}", extra));
+            }
+            Mode::Wow64Demo
         }
         Some("snapshot") => {
             if let Some(extra) = positional {
@@ -613,6 +629,8 @@ fn print_usage() {
          \tranel wasm-demo [options] [-- <guest-args>...]\n\
          \tranel gui-demo [options] [-- <guest-args>...]\n\
          \tranel win-gui-demo [options] [-- <guest-args>...]\n\
+         \tranel win-dll-demo [options] [-- <guest-args>...]\n\
+         \tranel wow64-demo [options] [-- <guest-args>...]\n\
          \tranel snapshot [options]\n\
          \tranel inspect <path-to-exe-or-elf> [options] [-- <guest-args>...]\n\
          \tranel run <path-to-elf-or-exe> [options] [-- <guest-args>...]\n\
@@ -782,7 +800,7 @@ fn main() -> ExitCode {
         .expect("ranel-cli must be inside workspace root");
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let opts = match parse_cli(&args) {
+    let mut opts = match parse_cli(&args) {
         Ok(o) => o,
         Err(msg) => {
             eprintln!("[ranel] error: {}", msg);
@@ -902,6 +920,62 @@ fn main() -> ExitCode {
                 .join("x86_64-pc-windows-msvc")
                 .join("debug")
                 .join("ranel-guest-win-gui.exe")
+        }
+        Mode::WinDllDemo => {
+            if let Err(code) = build_target(
+                workspace_root,
+                "ranel-guest-win-dll-helper",
+                "x86_64-pc-windows-msvc",
+                true,
+                opts.verbose,
+            ) {
+                return code;
+            }
+            if let Err(code) = build_target(
+                workspace_root,
+                "ranel-guest-win-dll-app",
+                "x86_64-pc-windows-msvc",
+                true,
+                opts.verbose,
+            ) {
+                return code;
+            }
+            let dll_path = workspace_root
+                .join("target")
+                .join("x86_64-pc-windows-msvc")
+                .join("release")
+                .join("ranel_guest_dll_helper.dll");
+            opts.mounts.push(MountSpec {
+                host_path: dll_path.clone(),
+                guest_path: String::from("/ranel_guest_dll_helper.dll"),
+                readonly: true,
+            });
+            opts.mounts.push(MountSpec {
+                host_path: dll_path,
+                guest_path: String::from("/helper2.dll"),
+                readonly: true,
+            });
+            workspace_root
+                .join("target")
+                .join("x86_64-pc-windows-msvc")
+                .join("release")
+                .join("ranel-guest-win-dll-app.exe")
+        }
+        Mode::Wow64Demo => {
+            if let Err(code) = build_target(
+                workspace_root,
+                "ranel-guest-win32-wow64",
+                "i686-pc-windows-msvc",
+                true,
+                opts.verbose,
+            ) {
+                return code;
+            }
+            workspace_root
+                .join("target")
+                .join("i686-pc-windows-msvc")
+                .join("release")
+                .join("ranel-guest-win32-wow64.exe")
         }
         Mode::Run(ref p) | Mode::Inspect(ref p) => {
             let resolved = resolve_path(p);
