@@ -168,7 +168,11 @@ pub fn query_value(hkey: u64, name: &str) -> Option<(u32, Vec<u8>)> {
 }
 
 fn format_preview(reg_type: u32, data: &[u8]) -> String {
-    if (reg_type == REG_SZ || reg_type == REG_EXPAND_SZ) && data.len() >= 2 && data.len() % 2 == 0 {
+    if (reg_type == REG_SZ || reg_type == REG_EXPAND_SZ)
+        && data.len() >= 2
+        && data.len() % 2 == 0
+        && data[1] == 0
+    {
         let mut units = Vec::new();
         for pair in data.chunks_exact(2) {
             let u = u16::from_le_bytes([pair[0], pair[1]]);
