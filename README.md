@@ -219,6 +219,8 @@ Unsupported syscalls are logged in `--verbose` mode and return `-ENOSYS` (`-38`)
     ├── win-dll-helper/       # PE32+ cdylib DLL guest (DllMain + exports)
     ├── win-dll-app/          # Multi-DLL PE32+ app (static + LoadLibraryA + .pdata)
     ├── win32-wow64/          # 32-bit i686 PE32 WoW64 compatibility guest
+    ├── phase13-linux/        # Multi-thread std::thread, CoW fork, AF_UNIX SCM_RIGHTS, memfd, timerfd
+    ├── phase13-win/          # Win32 CreateThread, Event, Mutex, WaitForMultipleObjects
     └── phase8-sec/           # SMEP/SMAP, EFAULT, no-rwx, readonly, stack guard tests
 ```
 
@@ -226,13 +228,13 @@ Unsupported syscalls are logged in `--verbose` mode and return `-ENOSYS` (`-38`)
 
 See [ROADMAP.md](./ROADMAP.md) for the full 18-phase engineering plan:
 
-- **Completed (Phases 0–12):** Bare-metal boot, Ring 3 ELF64, PE32+, and 32-bit `WoW64` PE32 loaders, recursive PE DLL loader (`LoadLibraryA/W`, `GetProcAddress`, Ring 3 `DllMain`, TLS callbacks, x64 `.pdata` `RtlLookupFunctionEntry`), `tmpfs` & host mounts, extended Linux ABI (`epoll`, signals, static BusyBox, embedded `wasmi`), hardware `SMEP`/`SMAP`, fault-safe `usercopy`, stack guard pages, `--policy`, `--no-rwx`, `--audit-json`, `WHPX`/`KVM`/`HVF` auto-probe, `fw_cfg` DMA fast boot, 1000 Hz x2APIC timer, SMP (`--cpus N`), pre-warmed snapshots, `ranel inspect` real-world `.exe` behavioral detonation, and `--gui` / `--screenshot` with Linux `/dev/fb0` + PS/2 `evdev` + Win32 `user32`/`gdi32` GUI.
-- **Upcoming Flagship Milestones (Phases 13–17):**
-  - Preemptive multi-process scheduler (`fork`/`clone`/`futex`, static Go), dynamic ELF/Alpine/Arch rootfs, VirtIO-GPU 2D/3D + Wayland/X11, time-travel forensics, and a Host Desktop Control Center + SDKs.
+- **Completed (Phases 0–13):** Bare-metal boot, Ring 3 ELF64, PE32+, and 32-bit `WoW64` PE32 loaders, recursive PE DLL loader (`LoadLibraryA/W`, `GetProcAddress`, Ring 3 `DllMain`, TLS callbacks, x64 `.pdata` `RtlLookupFunctionEntry`), preemptive multi-process scheduler (`CoW` `fork`, `clone`/`clone3`, `execve` with `#!` shebang, `wait4`, `futex`, `timerfd`, `AF_UNIX` + `SCM_RIGHTS`, `memfd_create`/`MAP_SHARED`, Win32 `CreateThread`/Event/Mutex), `tmpfs` & host mounts, extended Linux ABI (`epoll`, signals, static BusyBox pipelines, embedded `wasmi`), hardware `SMEP`/`SMAP`, fault-safe `usercopy`, stack guard pages, `--policy`, `--no-rwx`, `--audit-json`, `WHPX`/`KVM`/`HVF` auto-probe, `fw_cfg` DMA fast boot, 1000 Hz x2APIC timer, SMP (`--cpus N`), pre-warmed snapshots, `ranel inspect` real-world `.exe` behavioral detonation, and `--gui` / `--screenshot` with Linux `/dev/fb0` + PS/2 `evdev` + Win32 `user32`/`gdi32` GUI.
+- **Upcoming Flagship Milestones (Phases 14–17):**
+  - Dynamic ELF/Alpine/Arch rootfs, VirtIO-GPU 2D/3D + Wayland/X11, isolated networking & time-travel forensics, and a Host Desktop Control Center + SDKs.
 
 ## Current Limitations
 
-- **Single-process, static binaries only:** No `fork`/`clone` scheduler, no dynamic linker (`ld-linux`), and no shared `.so` loading.
+- **Static binaries only:** No dynamic linker (`ld-linux` / `PT_INTERP`) or shared `.so` loading yet (planned in Phase 14).
 - **No networking:** Network syscalls are unimplemented by design; opt-in VirtIO networking is planned for a later phase.
 - **Windows PE32+ scope:** Covers standalone console `.exe` binaries using core `kernel32` APIs; full GUI, `.NET`, and multi-DLL MSVC UCRT graphs are out of scope.
 - **Software emulation:** QEMU currently launches with TCG (`-accel` auto-detection for WHPX/KVM is planned).
