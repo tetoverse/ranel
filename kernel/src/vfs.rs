@@ -456,6 +456,20 @@ pub fn set_exports(paths: &[String]) {
     vfs.export_paths = resolved;
 }
 
+pub fn read_file_bytes_ci(candidates: &[String]) -> Option<(String, Vec<u8>)> {
+    let vfs = VFS.lock();
+    for cand in candidates {
+        if let Some((path, file)) = vfs
+            .files
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(cand))
+        {
+            return Some((path.clone(), file.data.clone()));
+        }
+    }
+    None
+}
+
 pub fn getcwd() -> String {
     let vfs = VFS.lock();
     if vfs.cwd.is_empty() {

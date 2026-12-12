@@ -64,7 +64,7 @@ fn enable_sse() {
 fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     enable_sse();
     let (smep, smap) = hardening::enable_cpu_protections();
-    serial_println!("[ranel] kernel booted (Phase 11)");
+    serial_println!("[ranel] kernel booted (Phase 12)");
     serial_println!("[ranel] CPU protections: SMEP={}, SMAP={}", smep, smap);
 
     gdt::init();
@@ -193,6 +193,13 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                 cfg.elf_bytes.len()
             );
 
+            vfs::init(cfg.ram_limit_bytes);
+            vfs::set_stdin(cfg.stdin_bytes);
+            for m in &cfg.mounts {
+                vfs::mount_file(&m.guest_path, m.data, m.readonly);
+            }
+            vfs::set_exports(&cfg.exports);
+
             let (entry_point, user_stack_top, initial_pages, max_vaddr) =
                 if is_pe {
                     let loaded = pe::load_pe(
@@ -265,12 +272,6 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                     )
                 };
 
-            vfs::init(cfg.ram_limit_bytes);
-            vfs::set_stdin(cfg.stdin_bytes);
-            for m in &cfg.mounts {
-                vfs::mount_file(&m.guest_path, m.data, m.readonly);
-            }
-            vfs::set_exports(&cfg.exports);
             sandbox::init_runtime(
                 mapper,
                 frame_allocator,
