@@ -101,8 +101,8 @@ enum HandleKind {
         nonblock: bool,
     },
     SignalFd {
-        mask: u64,
-        nonblock: bool,
+        _mask: u64,
+        _nonblock: bool,
     },
     UnixSocket {
         sock_id: u64,
@@ -1712,7 +1712,10 @@ pub fn get_timerfd(fd: u64) -> Option<(u64, u64)> {
 
 pub fn open_signalfd(mask: u64, nonblock: bool) -> i64 {
     let mut vfs = VFS.lock();
-    let hid = vfs.alloc_handle(HandleKind::SignalFd { mask, nonblock });
+    let hid = vfs.alloc_handle(HandleKind::SignalFd {
+        _mask: mask,
+        _nonblock: nonblock,
+    });
     vfs.alloc_fd(hid, 3) as i64
 }
 

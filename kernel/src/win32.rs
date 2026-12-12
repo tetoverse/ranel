@@ -27,6 +27,7 @@ pub const WIN32_DISPATCH_STUB_ADDR: u64 = WIN32_SHIM_BASE + 4 * 4096;
 pub const WIN32_LOADLIB_A_STUB_ADDR: u64 = WIN32_SHIM_BASE + 4 * 4096 + 0x100;
 pub const WIN32_LOADLIB_W_STUB_ADDR: u64 = WIN32_SHIM_BASE + 4 * 4096 + 0x200;
 pub const WIN32_ENTRY_BOOT_STUB_ADDR: u64 = WIN32_SHIM_BASE + 4 * 4096 + 0x300;
+pub const WIN32_THREAD_TRAMPOLINE_ADDR: u64 = WIN32_SHIM_BASE + 4 * 4096 + 0x400;
 pub const WIN32_TEB_BASE: u64 = 0x0000_0000_0801_0000;
 pub const WIN32_CMDLINE_BASE: u64 = 0x0000_0000_0802_0000;
 pub const WIN32_CMDLINE_W_BASE: u64 = 0x0000_0000_0802_1000;
@@ -58,6 +59,16 @@ static DYNAMIC_STUBS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 static LOADED_MODULES: Mutex<BTreeMap<u64, String>> = Mutex::new(BTreeMap::new());
 static WIN_CWD: Mutex<String> = Mutex::new(String::new());
 
+#[derive(Clone, Copy)]
+enum Win32SyncObj {
+    Thread(u64),
+    Event { manual_reset: bool, signaled: bool },
+    MutexObj { owner_tid: Option<u64>, recursion: u32 },
+}
+
+static SYNC_OBJS: Mutex<BTreeMap<u64, Win32SyncObj>> = Mutex::new(BTreeMap::new());
+static NEXT_SYNC_HANDLE: AtomicU64 = AtomicU64::new(0x4000_0001);
+
 pub fn reset_runtime() {
     LAST_ERROR.store(0, Ordering::Relaxed);
     IMAGE_BASE.store(0, Ordering::Relaxed);
@@ -71,6 +82,8 @@ pub fn reset_runtime() {
     HANDLE_PATHS.lock().clear();
     DYNAMIC_STUBS.lock().clear();
     LOADED_MODULES.lock().clear();
+    SYNC_OBJS.lock().clear();
+    NEXT_SYNC_HANDLE.store(0x4000_0001, Ordering::Relaxed);
     *WIN_CWD.lock() = String::from("C:\\");
 }
 
@@ -230,6 +243,15 @@ pub fn resolve_import(dll_name: &str, func_name: &str) -> u32 {
             "RtlLookupFunctionEntry" => 124,
             "RtlAddFunctionTable" => 125,
             "RtlDeleteFunctionTable" => 126,
+            "CreateThread" => 127,
+            "ExitThread" => 128,
+            "WaitForSingleObject" => 129,
+            "WaitForMultipleObjects" => 142,
+            "CreateEventA" | "CreateEventW" => 143,
+            "SetEvent" => 144,
+            "ResetEvent" => 145,
+            "CreateMutexA" | "CreateMutexW" => 146,
+            "ReleaseMutex" => 147,
             "GetStringTypeW" => 119,
             "LCMapStringW" | "LCMapStringEx" => 120,
             "FindFirstFileW" | "FindNextFileW" => 121,
@@ -253,6 +275,15 @@ pub fn resolve_import(dll_name: &str, func_name: &str) -> u32 {
             "RtlLookupFunctionEntry" => 124,
             "RtlAddFunctionTable" => 125,
             "RtlDeleteFunctionTable" => 126,
+            "CreateThread" => 127,
+            "ExitThread" => 128,
+            "WaitForSingleObject" => 129,
+            "WaitForMultipleObjects" => 142,
+            "CreateEventA" | "CreateEventW" => 143,
+            "SetEvent" => 144,
+            "ResetEvent" => 145,
+            "CreateMutexA" | "CreateMutexW" => 146,
+            "ReleaseMutex" => 147,
             _ => WIN32_UNSUPPORTED_ID,
         }
     } else if dll.starts_with("bcrypt") {
@@ -564,6 +595,26 @@ pub fn setup_runtime(
                         boot.as_ptr(),
                         (shim_virt + 0x300).as_mut_ptr::<u8>(),
                         boot.len(),
+                    );
+                }
+            }
+
+            // Ring 3 CreateThread trampoline (+0x400):
+            // sub rsp, 0x20; call rbx (lpStartAddress(rcx=lpParameter)); mov r10d, eax; mov eax, 0x10080; syscall
+            {
+                let nr = (WIN32_SYSCALL_BASE as u32 + 128u32).to_le_bytes();
+                let thr_stub: [u8; 16] = [
+                    0x48, 0x83, 0xEC, 0x20, // sub rsp, 0x20
+                    0xFF, 0xD3, // call rbx
+                    0x41, 0x89, 0xC2, // mov r10d, eax
+                    0xB8, nr[0], nr[1], nr[2], nr[3], // mov eax, 0x10080
+                    0x0F, 0x05, // syscall
+                ];
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        thr_stub.as_ptr(),
+                        (shim_virt + 0x400).as_mut_ptr::<u8>(),
+                        thr_stub.len(),
                     );
                 }
             }
@@ -1126,7 +1177,8 @@ pub(crate) fn dispatch_win32_args(id: u32, args: &[u64; 10], is_32bit: bool) -> 
         15 => WIN32_CMDLINE_BASE as i64,
         52 => WIN32_CMDLINE_W_BASE as i64,
         // GetCurrentProcessId / GetCurrentThreadId
-        16 | 17 => 1,
+        16 => crate::sched::current_pid() as i64,
+        17 => crate::sched::current_tid() as i64,
         // GetLastError / SetLastError
         18 => LAST_ERROR.load(Ordering::Relaxed) as i64,
         19 => {
@@ -1605,6 +1657,10 @@ pub(crate) fn dispatch_win32_args(id: u32, args: &[u64; 10], is_32bit: bool) -> 
                     "Sleep",
                     "long sleep skipped to prevent stall",
                 );
+            } else if arg1 > 0 {
+                crate::sched::sleep_ticks(arg1);
+            } else {
+                crate::sched::yield_now();
             }
             0
         }
@@ -1730,6 +1786,142 @@ pub(crate) fn dispatch_win32_args(id: u32, args: &[u64; 10], is_32bit: bool) -> 
         }
         // RtlDeleteFunctionTable
         126 => 1,
+        // CreateThread(lpAttrs, dwStackSize, lpStartAddress, lpParameter, dwFlags, lpThreadId)
+        127 => {
+            let stack_size = (arg2.max(65536) + 4095) & !4095;
+            let stack_base = crate::sandbox::sys_mmap(0, stack_size, 3, 0x20, 0, 0);
+            if stack_base < 0 {
+                return 0;
+            }
+            let stack_top = ((stack_base as u64 + stack_size) - 0x20) & !0xFu64;
+            let (ucode, udata) = crate::gdt::user_selectors();
+            let gs_base = unsafe { Msr::new(0xC000_0101).read() };
+            let fs_base = unsafe { Msr::new(0xC000_0100).read() };
+            let irq_frame = crate::sched::IrqFrame {
+                rbx: arg3, // lpStartAddress
+                rcx: arg4, // lpParameter
+                rip: WIN32_THREAD_TRAMPOLINE_ADDR,
+                cs: (ucode.0 | 3) as u64,
+                rflags: 0x202,
+                rsp: stack_top,
+                ss: (udata.0 | 3) as u64,
+                ..crate::sched::IrqFrame::default()
+            };
+            let (tid, _) = crate::sched::spawn_user_task(
+                true,
+                crate::sched::current_cr3(),
+                fs_base,
+                gs_base,
+                0,
+                irq_frame,
+            );
+            if args[5] != 0 {
+                let _ = write_user_val(args[5], &(tid as u32));
+            }
+            let h = NEXT_SYNC_HANDLE.fetch_add(1, Ordering::Relaxed);
+            SYNC_OBJS.lock().insert(h, Win32SyncObj::Thread(tid));
+            h as i64
+        }
+        // ExitThread(dwExitCode)
+        128 => crate::sched::exit_current_thread(arg1 as i32),
+        // WaitForSingleObject(hHandle, dwMilliseconds)
+        129 => wait_win32_object(arg1, arg2 as u32),
+        // WaitForMultipleObjects(nCount, lpHandles, bWaitAll, dwMilliseconds)
+        142 => {
+            let count = (arg1 as usize).min(64);
+            let mut handles = Vec::with_capacity(count);
+            for i in 0..count {
+                let h = if is_32bit {
+                    read_user_val::<u32>(arg2 + (i as u64) * 4).unwrap_or(0) as u64
+                } else {
+                    read_user_val::<u64>(arg2 + (i as u64) * 8).unwrap_or(0)
+                };
+                handles.push(h);
+            }
+            if arg3 != 0 {
+                for &h in &handles {
+                    wait_win32_object(h, arg4 as u32);
+                }
+                0
+            } else {
+                loop {
+                    for (idx, &h) in handles.iter().enumerate() {
+                        if try_acquire_win32_object(h) {
+                            return idx as i64;
+                        }
+                    }
+                    crate::sched::yield_now();
+                }
+            }
+        }
+        // CreateEventA / CreateEventW(lpAttrs, bManualReset, bInitialState, lpName)
+        143 => {
+            let h = NEXT_SYNC_HANDLE.fetch_add(1, Ordering::Relaxed);
+            SYNC_OBJS.lock().insert(
+                h,
+                Win32SyncObj::Event {
+                    manual_reset: arg2 != 0,
+                    signaled: arg3 != 0,
+                },
+            );
+            h as i64
+        }
+        // SetEvent(hEvent)
+        144 => {
+            if let Some(Win32SyncObj::Event { signaled, .. }) = SYNC_OBJS.lock().get_mut(&arg1) {
+                *signaled = true;
+            }
+            crate::sched::wake_sync(arg1);
+            1
+        }
+        // ResetEvent(hEvent)
+        145 => {
+            if let Some(Win32SyncObj::Event { signaled, .. }) = SYNC_OBJS.lock().get_mut(&arg1) {
+                *signaled = false;
+            }
+            1
+        }
+        // CreateMutexA / CreateMutexW(lpAttrs, bInitialOwner, lpName)
+        146 => {
+            let h = NEXT_SYNC_HANDLE.fetch_add(1, Ordering::Relaxed);
+            let owner = if arg2 != 0 {
+                Some(crate::sched::current_tid())
+            } else {
+                None
+            };
+            SYNC_OBJS.lock().insert(
+                h,
+                Win32SyncObj::MutexObj {
+                    owner_tid: owner,
+                    recursion: u32::from(arg2 != 0),
+                },
+            );
+            h as i64
+        }
+        // ReleaseMutex(hMutex)
+        147 => {
+            let cur_tid = crate::sched::current_tid();
+            let mut wake = false;
+            if let Some(Win32SyncObj::MutexObj {
+                owner_tid,
+                recursion,
+            }) = SYNC_OBJS.lock().get_mut(&arg1)
+            {
+                if *owner_tid == Some(cur_tid) {
+                    if *recursion > 1 {
+                        *recursion -= 1;
+                    } else {
+                        *owner_tid = None;
+                        *recursion = 0;
+                        wake = true;
+                    }
+                }
+            }
+            if wake {
+                crate::sched::wake_sync(arg1);
+            }
+            1
+        }
         // ntdll
         130 | 131 => {
             if id == 131 && arg2 == 7 {
@@ -2307,5 +2499,62 @@ pub(crate) fn dispatch_win32_args(id: u32, args: &[u64; 10], is_32bit: bool) -> 
             serial_println!("[ranel] blocked unsupported Win32 import (id={})", id);
             0
         }
+    }
+}
+
+fn try_acquire_win32_object(handle: u64) -> bool {
+    let cur_tid = crate::sched::current_tid();
+    let mut objs = SYNC_OBJS.lock();
+    match objs.get_mut(&handle) {
+        Some(Win32SyncObj::Thread(tid)) => !crate::sched::is_thread_alive(*tid),
+        Some(Win32SyncObj::Event {
+            manual_reset,
+            signaled,
+        }) => {
+            if *signaled {
+                if !*manual_reset {
+                    *signaled = false;
+                }
+                true
+            } else {
+                false
+            }
+        }
+        Some(Win32SyncObj::MutexObj {
+            owner_tid,
+            recursion,
+        }) => {
+            if owner_tid.is_none() || *owner_tid == Some(cur_tid) {
+                *owner_tid = Some(cur_tid);
+                *recursion += 1;
+                true
+            } else {
+                false
+            }
+        }
+        None => true,
+    }
+}
+
+fn wait_win32_object(handle: u64, timeout_ms: u32) -> i64 {
+    let block_key = {
+        let objs = SYNC_OBJS.lock();
+        match objs.get(&handle) {
+            Some(Win32SyncObj::Thread(tid)) => *tid,
+            _ => handle,
+        }
+    };
+    let start_ms = crate::timer::elapsed_ms();
+    loop {
+        if try_acquire_win32_object(handle) {
+            return 0; // WAIT_OBJECT_0
+        }
+        if timeout_ms == 0 {
+            return 258; // WAIT_TIMEOUT
+        }
+        if timeout_ms != u32::MAX && crate::timer::elapsed_ms().saturating_sub(start_ms) >= timeout_ms as u64 {
+            return 258;
+        }
+        crate::sched::block_sync(block_key);
     }
 }

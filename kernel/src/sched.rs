@@ -201,10 +201,6 @@ pub fn init(cr3_phys: u64, fs_base: u64, gs_base: u64) {
     CURRENT_PID.store(1, Ordering::Relaxed);
 }
 
-pub fn is_initialized() -> bool {
-    SCHED.lock().initialized
-}
-
 pub fn current_tid() -> u64 {
     CURRENT_TID.load(Ordering::Relaxed)
 }
@@ -227,14 +223,6 @@ pub fn current_pgid() -> u64 {
         return 1;
     }
     st.tasks[st.current_idx].pgid
-}
-
-pub fn current_sid() -> u64 {
-    let st = SCHED.lock();
-    if !st.initialized {
-        return 1;
-    }
-    st.tasks[st.current_idx].sid
 }
 
 pub fn current_cr3() -> u64 {
@@ -274,15 +262,6 @@ pub fn set_clear_child_tid(addr: u64) {
     if st.initialized {
         let idx = st.current_idx;
         st.tasks[idx].clear_child_tid = addr;
-    }
-}
-
-pub fn clear_child_tid_addr() -> u64 {
-    let st = SCHED.lock();
-    if st.initialized {
-        st.tasks[st.current_idx].clear_child_tid
-    } else {
-        0
     }
 }
 
