@@ -47,7 +47,6 @@ pub struct LoadedModule {
     pub name: String,
     pub base: u64,
     pub size: u64,
-    pub entry_point: u64,
     pub is_32bit: bool,
     pub exports_by_name: BTreeMap<String, u64>,
     pub exports_by_ordinal: BTreeMap<u16, u64>,
@@ -510,10 +509,6 @@ pub fn pop_next_boot_callback() -> Option<BootCallback> {
     }
 }
 
-pub fn has_pending_boot_callbacks() -> bool {
-    !PENDING_BOOT_CALLBACKS.lock().is_empty()
-}
-
 pub fn add_dynamic_function_table(table_addr: u64, entry_count: u32, base_addr: u64) {
     DYNAMIC_PDATA
         .lock()
@@ -797,7 +792,6 @@ fn load_pe_image(
         name: normalize_dll_basename(module_name),
         base: load_base,
         size: size_of_image,
-        entry_point,
         is_32bit,
         exports_by_name,
         exports_by_ordinal,

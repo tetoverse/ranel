@@ -22,6 +22,13 @@ static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
     idt.divide_error.set_handler_fn(divide_error_handler);
     idt.invalid_opcode.set_handler_fn(invalid_opcode_handler);
     idt[timer::TIMER_VECTOR].set_handler_fn(timer_interrupt_handler);
+    unsafe {
+        idt[crate::wow64::WOW64_SYSCALL_VECTOR]
+            .set_handler_addr(VirtAddr::new(
+                crate::wow64::wow64_int81_entry as *const () as u64,
+            ))
+            .set_privilege_level(PrivilegeLevel::Ring3);
+    }
     idt
 });
 

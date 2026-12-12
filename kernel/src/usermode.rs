@@ -198,6 +198,64 @@ pub fn prepare_windows_stack(
     Ok(USER_STACK_TOP - 0x28)
 }
 
+pub fn prepare_windows_stack_32(
+    mapper: &mut OffsetPageTable<'static>,
+    frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+    phys_mem_offset: VirtAddr,
+) -> Result<u64, &'static str> {
+    let _ = prepare_windows_stack(mapper, frame_allocator, phys_mem_offset)?;
+    Ok(USER_STACK_TOP - 0x20)
+}
+
+pub unsafe fn enter_usermode_compat32(entry_point: u32, user_esp: u32) -> ! {
+    let (user_code32, user_data, user_teb32) = crate::gdt::user_compat32_selectors();
+    let ucode32_sel = (user_code32.0 | 3) as u64;
+    let udata_sel = (user_data.0 | 3) as u64;
+    let uteb32_sel = (user_teb32.0 | 3) as u64;
+    let user_rflags: u64 = 0x202;
+
+    unsafe {
+        let mut fs_base = x86_64::registers::model_specific::Msr::new(0xC000_0100);
+        asm!(
+            "mov ds, {udata:x}",
+            "mov es, {udata:x}",
+            "mov fs, {uteb32:x}",
+            udata = in(reg) udata_sel,
+            uteb32 = in(reg) uteb32_sel,
+        );
+        fs_base.write(crate::win32::WIN32_TEB_BASE);
+        asm!(
+            "push {udata}",
+            "push {rsp_val}",
+            "push {rflags}",
+            "push {ucode32}",
+            "push {rip_val}",
+            "xor rax, rax",
+            "xor rbx, rbx",
+            "xor rcx, rcx",
+            "xor rdx, rdx",
+            "xor rsi, rsi",
+            "xor rdi, rdi",
+            "xor rbp, rbp",
+            "xor r8, r8",
+            "xor r9, r9",
+            "xor r10, r10",
+            "xor r11, r11",
+            "xor r12, r12",
+            "xor r13, r13",
+            "xor r14, r14",
+            "xor r15, r15",
+            "iretq",
+            udata = in(reg) udata_sel,
+            rsp_val = in(reg) user_esp as u64,
+            rflags = in(reg) user_rflags,
+            ucode32 = in(reg) ucode32_sel,
+            rip_val = in(reg) entry_point as u64,
+            options(noreturn),
+        );
+    }
+}
+
 pub unsafe fn enter_usermode(entry_point: u64, user_stack_top: u64) -> ! {
     let (user_code, user_data) = crate::gdt::user_selectors();
     let user_rflags: u64 = 0x202;

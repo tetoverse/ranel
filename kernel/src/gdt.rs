@@ -36,6 +36,8 @@ struct Selectors {
     kernel_data: SegmentSelector,
     user_data: SegmentSelector,
     user_code: SegmentSelector,
+    user_code32: SegmentSelector,
+    user_teb32: SegmentSelector,
     tss_selector: SegmentSelector,
 }
 
@@ -46,6 +48,8 @@ static GDT: Lazy<(GlobalDescriptorTable, Selectors)> = Lazy::new(|| {
     let user_data = gdt.append(Descriptor::user_data_segment());
     let user_code = gdt.append(Descriptor::user_code_segment());
     let tss_selector = gdt.append(Descriptor::tss_segment(&TSS));
+    let user_code32 = gdt.append(Descriptor::UserSegment(0x00CF_FA00_0000_FFFF));
+    let user_teb32 = gdt.append(Descriptor::UserSegment(0x0840_F201_0000_0FFF));
     (
         gdt,
         Selectors {
@@ -53,6 +57,8 @@ static GDT: Lazy<(GlobalDescriptorTable, Selectors)> = Lazy::new(|| {
             kernel_data,
             user_data,
             user_code,
+            user_code32,
+            user_teb32,
             tss_selector,
         },
     )
@@ -75,4 +81,8 @@ pub fn kernel_selectors() -> (SegmentSelector, SegmentSelector) {
 
 pub fn user_selectors() -> (SegmentSelector, SegmentSelector) {
     (GDT.1.user_code, GDT.1.user_data)
+}
+
+pub fn user_compat32_selectors() -> (SegmentSelector, SegmentSelector, SegmentSelector) {
+    (GDT.1.user_code32, GDT.1.user_data, GDT.1.user_teb32)
 }

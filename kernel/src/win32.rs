@@ -74,6 +74,10 @@ pub fn reset_runtime() {
     *WIN_CWD.lock() = String::from("C:\\");
 }
 
+pub(crate) fn set_image_base(base: u64) {
+    IMAGE_BASE.store(base, Ordering::Relaxed);
+}
+
 pub fn set_entry_point(entry: u64) {
     ENTRY_POINT.store(entry, Ordering::Relaxed);
 }
@@ -382,7 +386,7 @@ pub fn resolve_or_stub(dll_name: &str, func_name: &str) -> u32 {
     next
 }
 
-fn map_win32_page(
+pub(crate) fn map_win32_page(
     mapper: &mut OffsetPageTable<'static>,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
     phys_mem_offset: VirtAddr,
@@ -610,7 +614,19 @@ pub fn setup_runtime(
         gs_base.write(WIN32_TEB_BASE);
     }
 
-    // 3. Command line pages (ASCII + UTF-16LE)
+    // 3 & 4. Command line & environment block pages (ASCII + UTF-16LE)
+    setup_cmdline_and_env(mapper, frame_allocator, phys_mem_offset, argv, env)?;
+
+    Ok(WIN32_SHIM_PAGES + 5)
+}
+
+pub(crate) fn setup_cmdline_and_env(
+    mapper: &mut OffsetPageTable<'static>,
+    frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+    phys_mem_offset: VirtAddr,
+    argv: &[String],
+    env: &[String],
+) -> Result<usize, &'static str> {
     let ro_data_flags =
         PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::NO_EXECUTE;
     let cmd_a_virt = map_win32_page(
@@ -707,7 +723,7 @@ pub fn setup_runtime(
         }
     }
 
-    Ok(WIN32_SHIM_PAGES + 5)
+    Ok(4)
 }
 
 fn stack_arg(rsp: u64, idx: u64) -> u64 {
@@ -800,10 +816,26 @@ fn lookup_env(name: &str) -> Option<String> {
 pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
     let id = (frame.rax - WIN32_SYSCALL_BASE) as u32;
     crate::audit::record_syscall(frame.rax);
-    let arg1 = frame.r10;
-    let arg2 = frame.rdx;
-    let arg3 = frame.r8;
-    let arg4 = frame.r9;
+    let args = [
+        frame.r10,
+        frame.rdx,
+        frame.r8,
+        frame.r9,
+        stack_arg(frame.rsp, 0),
+        stack_arg(frame.rsp, 1),
+        stack_arg(frame.rsp, 2),
+        stack_arg(frame.rsp, 3),
+        stack_arg(frame.rsp, 4),
+        stack_arg(frame.rsp, 5),
+    ];
+    dispatch_win32_args(id, &args, false)
+}
+
+pub(crate) fn dispatch_win32_args(id: u32, args: &[u64; 10], is_32bit: bool) -> i64 {
+    let arg1 = args[0];
+    let arg2 = args[1];
+    let arg3 = args[2];
+    let arg4 = args[3];
 
     if id >= DYNAMIC_STUB_START {
         let idx = (id - DYNAMIC_STUB_START) as usize;
@@ -943,7 +975,7 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
             };
             let path = normalize_win_path(&raw_path);
             let desired_access = arg2 as u32;
-            let disposition = stack_arg(frame.rsp, 0) as u32;
+            let disposition = args[4] as u32;
             open_win_file(&path, desired_access, disposition)
         }
         // CloseHandle
@@ -1150,11 +1182,12 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
                     return real_base as i64;
                 }
                 if let Some((_matched_path, dll_bytes)) = crate::pe::find_dll_in_vfs(&n) {
-                    if crate::pe::detect_pe_bitness(&dll_bytes) == Some(false) {
-                        match crate::sandbox::load_dll_into_runtime(&n, &dll_bytes, false) {
+                    if crate::pe::detect_pe_bitness(&dll_bytes) == Some(is_32bit) {
+                        match crate::sandbox::load_dll_into_runtime(&n, &dll_bytes, is_32bit) {
                             Ok((dll_base, dll_entry)) => {
                                 serial_println!(
-                                    "[ranel] loaded PE32+ DLL '{}' at {:#x} (entry={:#x})",
+                                    "[ranel] loaded PE{} DLL '{}' at {:#x} (entry={:#x})",
+                                    if is_32bit { "32" } else { "32+" },
                                     n,
                                     dll_base,
                                     dll_entry
@@ -1466,8 +1499,8 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
             };
             let bytes = text.as_bytes();
             let need = bytes.len() + usize::from(wlen < 0);
-            let dst_len = stack_arg(frame.rsp, 1) as usize;
-            let dst_ptr = stack_arg(frame.rsp, 0);
+            let dst_len = args[5] as usize;
+            let dst_ptr = args[4];
             if dst_ptr == 0 || dst_len == 0 {
                 return need as i64;
             }
@@ -1497,8 +1530,8 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
             };
             let units: Vec<u16> = text.encode_utf16().collect();
             let need = units.len() + usize::from(slen < 0);
-            let dst_chars = stack_arg(frame.rsp, 1) as usize;
-            let dst_ptr = stack_arg(frame.rsp, 0);
+            let dst_chars = args[5] as usize;
+            let dst_ptr = args[4];
             if dst_ptr == 0 || dst_chars == 0 {
                 return need as i64;
             }
@@ -1542,14 +1575,24 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
         // GetSystemInfo / GetNativeSystemInfo
         93 => {
             if arg1 != 0 {
-                let mut buf = [0u8; 48];
-                buf[0..2].copy_from_slice(&9u16.to_le_bytes()); // PROCESSOR_ARCHITECTURE_AMD64
-                buf[4..8].copy_from_slice(&4096u32.to_le_bytes()); // PageSize
-                buf[8..16].copy_from_slice(&0x10000u64.to_le_bytes()); // MinAppAddr
-                buf[16..24].copy_from_slice(&0x7FFF_FFFF_0000u64.to_le_bytes()); // MaxAppAddr
                 let cpus = crate::smp::online_cpus().max(1);
-                buf[32..36].copy_from_slice(&cpus.to_le_bytes());
-                let _ = copy_to_user(arg1, &buf);
+                if is_32bit {
+                    let mut buf = [0u8; 36];
+                    buf[0..2].copy_from_slice(&0u16.to_le_bytes()); // PROCESSOR_ARCHITECTURE_INTEL
+                    buf[4..8].copy_from_slice(&4096u32.to_le_bytes());
+                    buf[8..12].copy_from_slice(&0x10000u32.to_le_bytes());
+                    buf[12..16].copy_from_slice(&0x7FFF_0000u32.to_le_bytes());
+                    buf[20..24].copy_from_slice(&cpus.to_le_bytes());
+                    let _ = copy_to_user(arg1, &buf);
+                } else {
+                    let mut buf = [0u8; 48];
+                    buf[0..2].copy_from_slice(&9u16.to_le_bytes()); // PROCESSOR_ARCHITECTURE_AMD64
+                    buf[4..8].copy_from_slice(&4096u32.to_le_bytes()); // PageSize
+                    buf[8..16].copy_from_slice(&0x10000u64.to_le_bytes()); // MinAppAddr
+                    buf[16..24].copy_from_slice(&0x7FFF_FFFF_0000u64.to_le_bytes()); // MaxAppAddr
+                    buf[32..36].copy_from_slice(&cpus.to_le_bytes());
+                    let _ = copy_to_user(arg1, &buf);
+                }
             }
             0
         }
@@ -1699,7 +1742,7 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
         }
         132 => {
             let size = read_user_val::<u64>(arg4).unwrap_or(4096);
-            let prot_win = stack_arg(frame.rsp, 1);
+            let prot_win = args[5];
             if (prot_win & 0xC0) != 0 {
                 crate::inspect::record_rwx("NtAllocateVirtualMemory", size);
             }
@@ -1718,9 +1761,9 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
             let Some(fd) = win32_handle_to_fd(arg1) else {
                 return -1073741816i32 as i64; // STATUS_INVALID_HANDLE
             };
-            let io_status = stack_arg(frame.rsp, 0);
-            let buf_ptr = stack_arg(frame.rsp, 1);
-            let len = (stack_arg(frame.rsp, 2) as u32).min(65536) as usize;
+            let io_status = args[4];
+            let buf_ptr = args[5];
+            let len = (args[6] as u32).min(65536) as usize;
             let mut buf = vec![0u8; len];
             if len > 0 && copy_from_user(&mut buf, buf_ptr).is_err() {
                 return -1073741819i32 as i64; // STATUS_ACCESS_VIOLATION
@@ -1754,9 +1797,9 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
             let Some(fd) = win32_handle_to_fd(arg1) else {
                 return -1073741816i32 as i64;
             };
-            let io_status = stack_arg(frame.rsp, 0);
-            let buf_ptr = stack_arg(frame.rsp, 1);
-            let len = (stack_arg(frame.rsp, 2) as u32).min(65536) as usize;
+            let io_status = args[4];
+            let buf_ptr = args[5];
+            let len = (args[6] as u32).min(65536) as usize;
             let mut buf = vec![0u8; len];
             let n = crate::vfs::read(fd, &mut buf);
             if n < 0 {
@@ -1773,7 +1816,7 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
         }
         // NtQueryVolumeInformationFile
         137 => {
-            let fs_class = stack_arg(frame.rsp, 0) as u32;
+            let fs_class = args[4] as u32;
             if fs_class == 4 && arg4 >= 8 && arg3 != 0 {
                 let dev_type: u32 = match win32_handle_to_fd(arg1) {
                     Some(0..=2) => 0x0000_0050, // FILE_DEVICE_CONSOLE
@@ -1824,14 +1867,18 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
                 crate::winreg::open_key(arg1, &subkey)
             };
             let out_ptr = if is_create {
-                stack_arg(frame.rsp, 3)
+                args[7]
             } else {
-                stack_arg(frame.rsp, 0)
+                args[4]
             };
             match res {
                 Ok(h) => {
                     if out_ptr != 0 {
-                        let _ = write_user_val(out_ptr, &h);
+                        if is_32bit {
+                            let _ = write_user_val(out_ptr, &(h as u32));
+                        } else {
+                            let _ = write_user_val(out_ptr, &h);
+                        }
                     }
                     0
                 }
@@ -1851,8 +1898,8 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
             if type_ptr != 0 {
                 let _ = write_user_val(type_ptr, &rtype);
             }
-            let data_ptr = stack_arg(frame.rsp, 0);
-            let len_ptr = stack_arg(frame.rsp, 1);
+            let data_ptr = args[4];
+            let len_ptr = args[5];
             let cap = if len_ptr != 0 {
                 read_user_val::<u32>(len_ptr).unwrap_or(0) as usize
             } else {
@@ -1876,8 +1923,8 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
                 read_user_utf16(arg2, 256).unwrap_or_default()
             };
             let reg_type = arg4 as u32;
-            let data_ptr = stack_arg(frame.rsp, 0);
-            let data_len = (stack_arg(frame.rsp, 1) as usize).min(4096);
+            let data_ptr = args[4];
+            let data_len = (args[5] as usize).min(4096);
             let mut data = vec![0u8; data_len];
             if data_len > 0 && copy_from_user(&mut data, data_ptr).is_err() {
                 return 87;
@@ -2075,10 +2122,10 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
             } else {
                 read_user_utf16(arg3, 256).unwrap_or_default()
             };
-            let x = stack_arg(frame.rsp, 0) as i32;
-            let y = stack_arg(frame.rsp, 1) as i32;
-            let w = stack_arg(frame.rsp, 2) as i32;
-            let h = stack_arg(frame.rsp, 3) as i32;
+            let x = args[4] as i32;
+            let y = args[5] as i32;
+            let w = args[6] as i32;
+            let h = args[7] as i32;
             crate::wingui::create_window(&class_name, &title, x, y, w, h) as i64
         }
         // ShowWindow
@@ -2107,7 +2154,7 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
         }
         // PeekMessageA/W
         210 => {
-            let remove = (stack_arg(frame.rsp, 0) & 1) != 0;
+            let remove = (args[4] & 1) != 0;
             if let Some((msg, _)) = crate::wingui::next_message(arg2, remove, false) {
                 let _ = write_user_val(arg1, &msg);
                 1
@@ -2228,7 +2275,7 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
             } else {
                 read_user_utf16(arg4, 512).unwrap_or_default()
             };
-            let max_c = stack_arg(frame.rsp, 0) as usize;
+            let max_c = args[4] as usize;
             let trimmed: String = if max_c > 0 && max_c < text.len() {
                 text.chars().take(max_c).collect()
             } else {
@@ -2242,7 +2289,7 @@ pub fn dispatch(frame: &mut SyscallFrame) -> i64 {
             arg4 as i64
         }
         239 => {
-            let b = stack_arg(frame.rsp, 0) as i32;
+            let b = args[4] as i32;
             crate::wingui::rectangle(arg1, arg2 as i32, arg3 as i32, arg4 as i32, b);
             1
         }

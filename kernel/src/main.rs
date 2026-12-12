@@ -30,6 +30,7 @@ mod vfs;
 mod win32;
 mod wingui;
 mod winreg;
+mod wow64;
 
 use alloc::{boxed::Box, string::String, vec::Vec};
 use bootloader_api::config::Mapping;
@@ -212,7 +213,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             }
             vfs::set_exports(&cfg.exports);
 
-            let (entry_point, user_stack_top, initial_pages, max_vaddr) =
+            let (entry_point, user_stack_top, initial_pages, max_vaddr, is_compat32) =
                 if is_pe {
                     let loaded = pe::load_pe(
                         cfg.elf_bytes,
@@ -221,42 +222,76 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                         phys_mem_offset,
                         cfg.ram_limit_bytes,
                     )
-                    .expect("failed to load guest PE32+");
-                    let win32_pages = win32::setup_runtime(
-                        &mut mapper,
-                        &mut frame_allocator,
-                        phys_mem_offset,
-                        loaded.load_base,
-                        loaded.tls_block_addr,
-                        &cfg.argv,
-                        &cfg.env,
-                    )
-                    .expect("failed to initialize Win32 runtime");
-                    win32::set_entry_point(loaded.entry_point);
-                    let start_addr = if loaded.has_boot_callbacks {
-                        win32::WIN32_ENTRY_BOOT_STUB_ADDR
+                    .expect("failed to load guest PE");
+                    if loaded.is_32bit {
+                        let wow_pages = wow64::setup_runtime_32(
+                            &mut mapper,
+                            &mut frame_allocator,
+                            phys_mem_offset,
+                            loaded.load_base,
+                            loaded.tls_block_addr,
+                            &cfg.argv,
+                            &cfg.env,
+                        )
+                        .expect("failed to initialize WoW64 runtime");
+                        let user_esp = usermode::prepare_windows_stack_32(
+                            &mut mapper,
+                            &mut frame_allocator,
+                            phys_mem_offset,
+                        )
+                        .expect("failed to map WoW64 user stack");
+                        serial_println!(
+                            "[ranel] entering Ring 3 (PE32 WoW64) at {:#x} (esp {:#x}, {} PE pages, {} imports)",
+                            loaded.entry_point,
+                            user_esp,
+                            loaded.pages_mapped,
+                            loaded.imports_resolved
+                        );
+                        (
+                            loaded.entry_point,
+                            user_esp,
+                            loaded.pages_mapped + wow_pages + usermode::USER_STACK_PAGES,
+                            loaded.max_vaddr,
+                            true,
+                        )
                     } else {
-                        loaded.entry_point
-                    };
-                    let user_rsp = usermode::prepare_windows_stack(
-                        &mut mapper,
-                        &mut frame_allocator,
-                        phys_mem_offset,
-                    )
-                    .expect("failed to map Windows user stack");
-                    serial_println!(
-                        "[ranel] entering Ring 3 (PE32+) at {:#x} (stack {:#x}, {} PE pages, {} imports)",
-                        loaded.entry_point,
-                        user_rsp,
-                        loaded.pages_mapped,
-                        loaded.imports_resolved
-                    );
-                    (
-                        start_addr,
-                        user_rsp,
-                        loaded.pages_mapped + win32_pages + usermode::USER_STACK_PAGES,
-                        loaded.max_vaddr,
-                    )
+                        let win32_pages = win32::setup_runtime(
+                            &mut mapper,
+                            &mut frame_allocator,
+                            phys_mem_offset,
+                            loaded.load_base,
+                            loaded.tls_block_addr,
+                            &cfg.argv,
+                            &cfg.env,
+                        )
+                        .expect("failed to initialize Win32 runtime");
+                        win32::set_entry_point(loaded.entry_point);
+                        let start_addr = if loaded.has_boot_callbacks {
+                            win32::WIN32_ENTRY_BOOT_STUB_ADDR
+                        } else {
+                            loaded.entry_point
+                        };
+                        let user_rsp = usermode::prepare_windows_stack(
+                            &mut mapper,
+                            &mut frame_allocator,
+                            phys_mem_offset,
+                        )
+                        .expect("failed to map Windows user stack");
+                        serial_println!(
+                            "[ranel] entering Ring 3 (PE32+) at {:#x} (stack {:#x}, {} PE pages, {} imports)",
+                            loaded.entry_point,
+                            user_rsp,
+                            loaded.pages_mapped,
+                            loaded.imports_resolved
+                        );
+                        (
+                            start_addr,
+                            user_rsp,
+                            loaded.pages_mapped + win32_pages + usermode::USER_STACK_PAGES,
+                            loaded.max_vaddr,
+                            false,
+                        )
+                    }
                 } else {
                     let loaded = elf::load_elf(
                         cfg.elf_bytes,
@@ -287,6 +322,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                         user_rsp,
                         loaded.pages_mapped + usermode::USER_STACK_PAGES,
                         loaded.max_vaddr,
+                        false,
                     )
                 };
 
@@ -301,7 +337,11 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             timer::arm_timeout(cfg.timeout_ms);
             serial_println!("---RANEL-GUEST-START---");
             unsafe {
-                usermode::enter_usermode(entry_point, user_stack_top);
+                if is_compat32 {
+                    usermode::enter_usermode_compat32(entry_point as u32, user_stack_top as u32);
+                } else {
+                    usermode::enter_usermode(entry_point, user_stack_top);
+                }
             }
         }
     }
