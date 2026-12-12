@@ -41,8 +41,8 @@ struct Selectors {
     tss_selector: SegmentSelector,
 }
 
-static GDT: Lazy<(GlobalDescriptorTable, Selectors)> = Lazy::new(|| {
-    let mut gdt = GlobalDescriptorTable::new();
+static GDT: Lazy<(GlobalDescriptorTable<16>, Selectors)> = Lazy::new(|| {
+    let mut gdt = GlobalDescriptorTable::empty();
     let kernel_code = gdt.append(Descriptor::kernel_code_segment());
     let kernel_data = gdt.append(Descriptor::kernel_data_segment());
     let user_data = gdt.append(Descriptor::user_data_segment());
