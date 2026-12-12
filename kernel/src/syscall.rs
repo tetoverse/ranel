@@ -523,36 +523,53 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         return;
     }
 
+const IO_STACK_BUF_SIZE: usize = 4096;
+
+#[inline]
+fn with_io_buf<F: FnOnce(&mut [u8]) -> i64>(len: usize, f: F) -> i64 {
+    if len <= IO_STACK_BUF_SIZE {
+        let mut stack = [0u8; IO_STACK_BUF_SIZE];
+        f(&mut stack[..len])
+    } else {
+        let mut heap = vec![0u8; len];
+        f(&mut heap)
+    }
+}
+
+fn read_into_user<F: FnOnce(&mut [u8]) -> i64>(user_ptr: u64, len: usize, reader: F) -> i64 {
+    if len == 0 {
+        return 0;
+    }
+    with_io_buf(len, |kbuf| {
+        let n = reader(kbuf);
+        if n > 0 {
+            match copy_to_user(user_ptr, &kbuf[..n as usize]) {
+                Ok(()) => n,
+                Err(e) => e,
+            }
+        } else {
+            n
+        }
+    })
+}
+
+fn write_from_user<F: FnOnce(&[u8]) -> i64>(user_ptr: u64, len: usize, writer: F) -> i64 {
+    if len == 0 {
+        return 0;
+    }
+    with_io_buf(len, |kbuf| match copy_from_user(kbuf, user_ptr) {
+        Ok(()) => writer(kbuf),
+        Err(e) => e,
+    })
+}
+
     let ret: i64 = match num {
-        SYS_READ => {
-            let len = arg3.min(65536) as usize;
-            if len == 0 {
-                0
-            } else {
-                let mut kbuf = vec![0u8; len];
-                let n = crate::vfs::read(arg1, &mut kbuf);
-                if n > 0 {
-                    match copy_to_user(arg2, &kbuf[..n as usize]) {
-                        Ok(()) => n,
-                        Err(e) => e,
-                    }
-                } else {
-                    n
-                }
-            }
-        }
-        SYS_WRITE => {
-            let len = arg3.min(65536) as usize;
-            if len == 0 {
-                0
-            } else {
-                let mut kbuf = vec![0u8; len];
-                match copy_from_user(&mut kbuf, arg2) {
-                    Ok(()) => crate::vfs::write(arg1, &kbuf),
-                    Err(e) => e,
-                }
-            }
-        }
+        SYS_READ => read_into_user(arg2, arg3.min(65536) as usize, |kbuf| {
+            crate::vfs::read(arg1, kbuf)
+        }),
+        SYS_WRITE => write_from_user(arg2, arg3.min(65536) as usize, |kbuf| {
+            crate::vfs::write(arg1, kbuf)
+        }),
         SYS_OPEN => match read_user_cstr(arg1, 512) {
             Ok(path) => crate::vfs::open_at(AT_FDCWD, &path, arg2),
             Err(e) => e,
@@ -579,35 +596,12 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         SYS_RT_SIGPROCMASK => crate::signal::sys_rt_sigprocmask(arg1, arg2, arg3),
         SYS_SIGALTSTACK => 0,
         SYS_IOCTL => handle_ioctl(arg1, arg2, arg3),
-        SYS_PREAD64 => {
-            let len = arg3.min(65536) as usize;
-            if len == 0 {
-                0
-            } else {
-                let mut kbuf = vec![0u8; len];
-                let n = crate::vfs::pread(arg1, arg4 as usize, &mut kbuf);
-                if n > 0 {
-                    match copy_to_user(arg2, &kbuf[..n as usize]) {
-                        Ok(()) => n,
-                        Err(e) => e,
-                    }
-                } else {
-                    n
-                }
-            }
-        }
-        SYS_PWRITE64 => {
-            let len = arg3.min(65536) as usize;
-            if len == 0 {
-                0
-            } else {
-                let mut kbuf = vec![0u8; len];
-                match copy_from_user(&mut kbuf, arg2) {
-                    Ok(()) => crate::vfs::pwrite(arg1, arg4 as usize, &kbuf),
-                    Err(e) => e,
-                }
-            }
-        }
+        SYS_PREAD64 => read_into_user(arg2, arg3.min(65536) as usize, |kbuf| {
+            crate::vfs::pread(arg1, arg4 as usize, kbuf)
+        }),
+        SYS_PWRITE64 => write_from_user(arg2, arg3.min(65536) as usize, |kbuf| {
+            crate::vfs::pwrite(arg1, arg4 as usize, kbuf)
+        }),
         SYS_READV => {
             if arg3 > 1024 {
                 EINVAL
@@ -626,17 +620,10 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
                         continue;
                     }
                     let capped = iov.len.min(65536) as usize;
-                    let mut kbuf = vec![0u8; capped];
-                    let n = crate::vfs::read(arg1, &mut kbuf);
+                    let n = read_into_user(iov.base, capped, |kbuf| crate::vfs::read(arg1, kbuf));
                     if n < 0 {
                         err = Some(n);
                         break;
-                    }
-                    if n > 0 {
-                        if let Err(e) = copy_to_user(iov.base, &kbuf[..n as usize]) {
-                            err = Some(e);
-                            break;
-                        }
                     }
                     total += n;
                     if (n as usize) < capped {
@@ -668,12 +655,7 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
                         continue;
                     }
                     let capped = iov.len.min(65536) as usize;
-                    let mut kbuf = vec![0u8; capped];
-                    if let Err(e) = copy_from_user(&mut kbuf, iov.base) {
-                        err = Some(e);
-                        break;
-                    }
-                    let n = crate::vfs::write(arg1, &kbuf);
+                    let n = write_from_user(iov.base, capped, |kbuf| crate::vfs::write(arg1, kbuf));
                     if n < 0 {
                         err = Some(n);
                         break;
