@@ -91,6 +91,12 @@ cargo run -- win-gui-demo --gui --ram 32M -- --interactive
 
 # Headless PNG screenshot capture
 cargo run -- win-gui-demo --ram 32M --screenshot win-gui.png
+
+# Multi-DLL PE32+ guest (static + runtime LoadLibraryA / GetProcAddress / DllMain / .pdata)
+cargo run -- win-dll-demo
+
+# 32-bit i686 Windows (WoW64) PE32 compatibility guest
+cargo run -- wow64-demo
 ```
 
 ### Inspect an Untrusted Windows `.exe` (`ranel inspect`)
@@ -111,6 +117,8 @@ Usage:
 	ranel wasm-demo [options] [-- <guest-args>...]
 	ranel gui-demo [options] [-- <guest-args>...]
 	ranel win-gui-demo [options] [-- <guest-args>...]
+	ranel win-dll-demo [options] [-- <guest-args>...]
+	ranel wow64-demo [options] [-- <guest-args>...]
 	ranel snapshot [options]
 	ranel inspect <path-to-exe-or-elf> [options] [-- <guest-args>...]
 	ranel run <path-to-elf-or-exe> [options] [-- <guest-args>...]
@@ -208,6 +216,9 @@ Unsupported syscalls are logged in `--verbose` mode and return `-ENOSYS` (`-38`)
     ├── win-behav-sim/        # Synthetic Windows behavioral malware-simulation guest
     ├── gui-demo/             # Linux /dev/fb0 + evdev graphical GUI guest
     ├── win-gui-demo/         # Native Win32 user32/gdi32 graphical GUI guest
+    ├── win-dll-helper/       # PE32+ cdylib DLL guest (DllMain + exports)
+    ├── win-dll-app/          # Multi-DLL PE32+ app (static + LoadLibraryA + .pdata)
+    ├── win32-wow64/          # 32-bit i686 PE32 WoW64 compatibility guest
     └── phase8-sec/           # SMEP/SMAP, EFAULT, no-rwx, readonly, stack guard tests
 ```
 
@@ -215,9 +226,8 @@ Unsupported syscalls are logged in `--verbose` mode and return `-ENOSYS` (`-38`)
 
 See [ROADMAP.md](./ROADMAP.md) for the full 18-phase engineering plan:
 
-- **Completed (Phases 0–11):** Bare-metal boot, Ring 3 ELF64 & PE32+ `.exe` loaders, `tmpfs` & host mounts, extended Linux ABI (`epoll`, signals, static BusyBox, embedded `wasmi`), hardware `SMEP`/`SMAP`, fault-safe `usercopy`, stack guard pages, `--policy`, `--no-rwx`, `--audit-json`, `WHPX`/`KVM`/`HVF` auto-probe, `fw_cfg` DMA fast boot, 1000 Hz x2APIC timer, SMP (`--cpus N`), pre-warmed snapshots, `ranel inspect` real-world `.exe` behavioral detonation, and `--gui` / `--screenshot` with Linux `/dev/fb0` + PS/2 `evdev` + Win32 `user32`/`gdi32` GUI.
-- **Upcoming Flagship Milestones (Phases 12–17):**
-  - Real PE DLL loader (`LoadLibrary`/`GetProcAddress`, SEH) and 32-bit Windows (`WoW64`).
+- **Completed (Phases 0–12):** Bare-metal boot, Ring 3 ELF64, PE32+, and 32-bit `WoW64` PE32 loaders, recursive PE DLL loader (`LoadLibraryA/W`, `GetProcAddress`, Ring 3 `DllMain`, TLS callbacks, x64 `.pdata` `RtlLookupFunctionEntry`), `tmpfs` & host mounts, extended Linux ABI (`epoll`, signals, static BusyBox, embedded `wasmi`), hardware `SMEP`/`SMAP`, fault-safe `usercopy`, stack guard pages, `--policy`, `--no-rwx`, `--audit-json`, `WHPX`/`KVM`/`HVF` auto-probe, `fw_cfg` DMA fast boot, 1000 Hz x2APIC timer, SMP (`--cpus N`), pre-warmed snapshots, `ranel inspect` real-world `.exe` behavioral detonation, and `--gui` / `--screenshot` with Linux `/dev/fb0` + PS/2 `evdev` + Win32 `user32`/`gdi32` GUI.
+- **Upcoming Flagship Milestones (Phases 13–17):**
   - Preemptive multi-process scheduler (`fork`/`clone`/`futex`, static Go), dynamic ELF/Alpine/Arch rootfs, VirtIO-GPU 2D/3D + Wayland/X11, time-travel forensics, and a Host Desktop Control Center + SDKs.
 
 ## Current Limitations

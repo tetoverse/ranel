@@ -153,13 +153,13 @@ Bring graphical Linux and Windows applications to life inside `ranel` windows an
   - 2D GDI rasterizer (`BeginPaint`/`EndPaint`, `FillRect`, `TextOutA/W` with embedded 8x8 font, `CreateSolidBrush`, `SelectObject`, `Rectangle`, `SetPixel`, `MoveToEx`/`LineTo`).
 - [x] **Verification Targets:** Interactive Linux `/dev/fb0` GUI app (`guests/gui-demo`, `ranel gui-demo`), interactive native Windows GUI `.exe` (`guests/win-gui-demo`, `ranel win-gui-demo`), and headless `--screenshot` PNG verification.
 
-## Phase 12: Real PE DLL Loader & 32-Bit Windows (`WoW64`)
+## Phase 12: Real PE DLL Loader & 32-Bit Windows (`WoW64`) [Completed]
 
 Support multi-DLL Windows applications and legacy 32-bit `.exe` binaries:
 
-- [ ] **Recursive PE32+ DLL Loader (`kernel/src/pe.rs`):** DLL search paths, `LoadLibraryA/W`, `GetProcAddress`, `DllMain` attach/detach lifecycle, TLS callbacks, and x64 `.pdata` SEH unwind so third-party DLLs (`SDL2.dll`, `sqlite3.dll`, `zlib1.dll`, open-source runtime DLLs) load natively inside the sandbox.
-- [ ] **32-Bit Windows Compatibility (`WoW64`):** PE32 (`IMAGE_NT_OPTIONAL_HDR32_MAGIC`) `i386` loader, 32-bit compatibility GDT code segment (`L=0, D=1`), 32-bit TEB/PEB (`FS` base), and 32->64 Win32 API thunking for legacy 32-bit `.exe` utilities, installers, and malware samples.
-- [ ] **Verification Targets:** 32-bit `i686-pc-windows-msvc` `.exe` guest and multi-DLL Windows guest (`app.exe` loading `helper.dll`) verified under `ranel inspect`.
+- [x] **Recursive PE32+ DLL Loader (`kernel/src/pe.rs`):** VFS DLL search paths, Export Address Table parsing (by name, ordinal, and forwarders), `LoadLibraryA/W/ExW`, `GetProcAddress`, SMEP-safe Ring 3 `DllMain` attach lifecycle, TLS callbacks, and x64 `.pdata` SEH unwind (`RtlLookupFunctionEntry`, `RtlAddFunctionTable`).
+- [x] **32-Bit Windows Compatibility (`WoW64`, `kernel/src/wow64.rs`):** PE32 (`IMAGE_NT_OPTIONAL_HDR32_MAGIC`) `i386` loader, 32-bit compatibility GDT code segment (`L=0, D=1`) + `FS` TEB32 segment, `int 0x81` DPL=3 gate, TEB32/PEB32, `stdcall` Ring 3 trampolines, and 32->64 Win32 API thunking wired into `vfs`, `winreg`, and `inspect`.
+- [x] **Verification Targets:** Multi-DLL PE32+ Windows guest (`guests/win-dll-app` loading `guests/win-dll-helper`, `ranel win-dll-demo`) and 32-bit `i686-pc-windows-msvc` `.exe` guest (`guests/win32-wow64`, `ranel wow64-demo`) verified under both `ranel run` and `ranel inspect`.
 
 ## Phase 13: Preemptive Multi-Process Scheduler, Threads & IPC
 
