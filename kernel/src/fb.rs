@@ -129,9 +129,24 @@ pub fn fill_rect(x: i32, y: i32, w: i32, h: i32, rgb: u32) {
     let y0 = y.max(0) as u32;
     let x1 = (x + w).min(fb.width as i32).max(0) as u32;
     let y1 = (y + h).min(fb.height as i32).max(0) as u32;
-    for py in y0..y1 {
-        for px in x0..x1 {
-            unsafe { write_pixel_raw(&fb, px, py, rgb) };
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    for px in x0..x1 {
+        unsafe { write_pixel_raw(&fb, px, y0, rgb) };
+    }
+    let row_bytes = ((x1 - x0) as usize) * (fb.bpp as usize);
+    let stride_bytes = (fb.stride as usize) * (fb.bpp as usize);
+    let x_off = (x0 as usize) * (fb.bpp as usize);
+    let first_row_off = (y0 as usize) * stride_bytes + x_off;
+    for py in (y0 + 1)..y1 {
+        let dst_off = (py as usize) * stride_bytes + x_off;
+        if dst_off + row_bytes <= fb.byte_len {
+            unsafe {
+                let src = (fb.virt_addr as *const u8).add(first_row_off);
+                let dst = (fb.virt_addr as *mut u8).add(dst_off);
+                core::ptr::copy_nonoverlapping(src, dst, row_bytes);
+            }
         }
     }
 }

@@ -54,6 +54,7 @@ unsafe fn syscall6(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u6
 
 struct Canvas {
     ptr: *mut u8,
+    bg: Vec<u8>,
     len: usize,
     w: i32,
     h: i32,
@@ -64,81 +65,130 @@ struct Canvas {
 
 impl Canvas {
     #[inline]
-    fn put(&self, x: i32, y: i32, rgb: u32) {
-        if x < 0 || y < 0 || x >= self.w || y >= self.h {
-            return;
-        }
-        let off = (y as usize) * self.stride_bytes + (x as usize) * self.bpp;
-        if off + self.bpp > self.len {
-            return;
-        }
+    fn encode_pixel(&self, rgb: u32) -> [u8; 4] {
         let r = ((rgb >> 16) & 0xFF) as u8;
         let g = ((rgb >> 8) & 0xFF) as u8;
         let b = (rgb & 0xFF) as u8;
-        unsafe {
-            let p = self.ptr.add(off);
-            if self.is_bgr {
-                *p = b;
-                *p.add(1) = g;
-                *p.add(2) = r;
-            } else {
-                *p = r;
-                *p.add(1) = g;
-                *p.add(2) = b;
-            }
-            if self.bpp == 4 {
-                *p.add(3) = 0xFF;
-            }
+        if self.is_bgr {
+            [b, g, r, 0xFF]
+        } else {
+            [r, g, b, 0xFF]
         }
     }
 
-    fn fill_rect(&self, x: i32, y: i32, w: i32, h: i32, rgb: u32) {
+    fn fill_rect_buf(&mut self, to_bg: bool, x: i32, y: i32, w: i32, h: i32, rgb: u32) {
         let x0 = x.max(0);
         let y0 = y.max(0);
         let x1 = (x + w).min(self.w);
         let y1 = (y + h).min(self.h);
-        for py in y0..y1 {
-            for px in x0..x1 {
-                self.put(px, py, rgb);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let pix = self.encode_pixel(rgb);
+        let bpp = self.bpp;
+        let stride = self.stride_bytes;
+        let row_bytes = ((x1 - x0) as usize) * bpp;
+        let x_off = (x0 as usize) * bpp;
+        let first_off = (y0 as usize) * stride + x_off;
+        if first_off + row_bytes > self.len {
+            return;
+        }
+
+        if to_bg {
+            for px in 0..(x1 - x0) as usize {
+                let o = first_off + px * bpp;
+                self.bg[o..o + bpp].copy_from_slice(&pix[..bpp]);
+            }
+            for py in (y0 + 1)..y1 {
+                let dst_off = (py as usize) * stride + x_off;
+                if dst_off + row_bytes <= self.len {
+                    self.bg.copy_within(first_off..first_off + row_bytes, dst_off);
+                }
+            }
+        } else {
+            unsafe {
+                let base = self.ptr;
+                for px in 0..(x1 - x0) as usize {
+                    let o = first_off + px * bpp;
+                    core::ptr::copy_nonoverlapping(pix.as_ptr(), base.add(o), bpp);
+                }
+                for py in (y0 + 1)..y1 {
+                    let dst_off = (py as usize) * stride + x_off;
+                    if dst_off + row_bytes <= self.len {
+                        core::ptr::copy_nonoverlapping(
+                            base.add(first_off),
+                            base.add(dst_off),
+                            row_bytes,
+                        );
+                    }
+                }
             }
         }
     }
 
-    fn draw_cursor(&self, cx: i32, cy: i32) {
-        self.fill_rect(cx - 10, cy - 1, 21, 3, 0xFFFFFF);
-        self.fill_rect(cx - 1, cy - 10, 3, 21, 0xFFFFFF);
-        self.fill_rect(cx - 3, cy - 3, 7, 7, 0xF59E0B);
+    fn blit_full_bg(&self) {
+        unsafe {
+            core::ptr::copy_nonoverlapping(self.bg.as_ptr(), self.ptr, self.len);
+        }
+    }
+
+    fn restore_bg_rect(&self, x: i32, y: i32, w: i32, h: i32) {
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + w).min(self.w);
+        let y1 = (y + h).min(self.h);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let row_bytes = ((x1 - x0) as usize) * self.bpp;
+        let x_off = (x0 as usize) * self.bpp;
+        for py in y0..y1 {
+            let off = (py as usize) * self.stride_bytes + x_off;
+            if off + row_bytes <= self.len {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        self.bg.as_ptr().add(off),
+                        self.ptr.add(off),
+                        row_bytes,
+                    );
+                }
+            }
+        }
+    }
+
+    fn draw_cursor(&mut self, cx: i32, cy: i32) {
+        self.fill_rect_buf(false, cx - 10, cy - 1, 21, 3, 0xFFFFFF);
+        self.fill_rect_buf(false, cx - 1, cy - 10, 3, 21, 0xFFFFFF);
+        self.fill_rect_buf(false, cx - 3, cy - 3, 7, 7, 0xF59E0B);
     }
 }
 
-fn draw_scene(c: &Canvas, cx: i32, cy: i32, accent: u32) {
+fn draw_scene_bg(c: &mut Canvas, accent: u32) {
     // Sky/slate background gradient bands
     for row in 0..c.h {
         let t = (row * 40 / c.h.max(1)) as u32;
         let col = ((0x0F + t / 2) << 16) | ((0x17 + t / 2) << 8) | (0x2A + t);
-        c.fill_rect(0, row, c.w, 1, col);
+        c.fill_rect_buf(true, 0, row, c.w, 1, col);
     }
 
     // Main sandbox window panel
     let (wx, wy, ww, wh) = (120, 70, c.w - 240, c.h - 140);
-    c.fill_rect(wx + 8, wy + 8, ww, wh, 0x050811);
-    c.fill_rect(wx, wy, ww, wh, 0x334155);
-    c.fill_rect(wx + 2, wy + 2, ww - 4, 38, accent);
-    c.fill_rect(wx + ww - 42, wy + 8, 30, 24, 0xEF4444);
-    c.fill_rect(wx + 2, wy + 40, ww - 4, wh - 42, 0x1E293B);
+    c.fill_rect_buf(true, wx + 8, wy + 8, ww, wh, 0x050811);
+    c.fill_rect_buf(true, wx, wy, ww, wh, 0x334155);
+    c.fill_rect_buf(true, wx + 2, wy + 2, ww - 4, 38, accent);
+    c.fill_rect_buf(true, wx + ww - 42, wy + 8, 30, 24, 0xEF4444);
+    c.fill_rect_buf(true, wx + 2, wy + 40, ww - 4, wh - 42, 0x1E293B);
 
     // Color swatch cards & live telemetry bars
-    c.fill_rect(wx + 32, wy + 70, 280, 140, 0x2563EB);
-    c.fill_rect(wx + 332, wy + 70, 280, 140, 0x10B981);
-    c.fill_rect(wx + 632, wy + 70, 280, 140, 0xF59E0B);
+    c.fill_rect_buf(true, wx + 32, wy + 70, 280, 140, 0x2563EB);
+    c.fill_rect_buf(true, wx + 332, wy + 70, 280, 140, 0x10B981);
+    c.fill_rect_buf(true, wx + 632, wy + 70, 280, 140, 0xF59E0B);
 
     // Simulated waveform bars
     for i in 0..24 {
         let bh = 30 + ((i * 37) % 160);
-        c.fill_rect(wx + 36 + i * 38, wy + wh - 40 - bh, 24, bh, 0x38BDF8);
+        c.fill_rect_buf(true, wx + 36 + i * 38, wy + wh - 40 - bh, 24, bh, 0x38BDF8);
     }
-
-    c.draw_cursor(cx, cy);
 }
 
 fn main() {
@@ -173,8 +223,9 @@ fn main() {
     let mapped = unsafe { syscall6(SYS_MMAP, 0, smem_len as u64, 3, 1, fb_fd, 0) };
     assert!(mapped > 0, "fb mmap failed: {}", mapped);
 
-    let canvas = Canvas {
+    let mut canvas = Canvas {
         ptr: mapped as *mut u8,
+        bg: vec![0u8; smem_len],
         len: smem_len,
         w,
         h,
@@ -186,7 +237,9 @@ fn main() {
     let mut cx = w / 2;
     let mut cy = h / 2;
     let mut accent = 0x2563EBu32;
-    draw_scene(&canvas, cx, cy, accent);
+    draw_scene_bg(&mut canvas, accent);
+    canvas.blit_full_bg();
+    canvas.draw_cursor(cx, cy);
     println!("linux /dev/fb0 rendered {}x{} ({} bpp)", w, h, bits);
 
     if !interactive {
@@ -202,27 +255,35 @@ fn main() {
     loop {
         match ev_file.read(&mut buf) {
             Ok(n) if n >= 24 => {
-                let mut dirty = false;
+                let prev_cx = cx;
+                let prev_cy = cy;
+                let mut cursor_dirty = false;
+                let mut scene_dirty = false;
                 for chunk in buf[..n].chunks_exact(24) {
                     let ev = unsafe { std::ptr::read_unaligned(chunk.as_ptr() as *const InputEvent) };
                     if ev.ev_type == 2 && ev.code == 0 {
                         cx = (cx + ev.value).clamp(0, w - 1);
-                        dirty = true;
+                        cursor_dirty = true;
                     } else if ev.ev_type == 2 && ev.code == 1 {
                         cy = (cy + ev.value).clamp(0, h - 1);
-                        dirty = true;
+                        cursor_dirty = true;
                     } else if ev.ev_type == 1 && ev.value == 1 {
                         if ev.code == 0x01 || ev.code == 0x10 {
                             return; // ESC or Q
                         }
                         if ev.code == 272 {
                             accent = if accent == 0x2563EB { 0x10B981 } else { 0x2563EB };
-                            dirty = true;
+                            scene_dirty = true;
                         }
                     }
                 }
-                if dirty {
-                    draw_scene(&canvas, cx, cy, accent);
+                if scene_dirty {
+                    draw_scene_bg(&mut canvas, accent);
+                    canvas.blit_full_bg();
+                    canvas.draw_cursor(cx, cy);
+                } else if cursor_dirty {
+                    canvas.restore_bg_rect(prev_cx - 11, prev_cy - 11, 23, 23);
+                    canvas.draw_cursor(cx, cy);
                 }
             }
             _ => std::hint::spin_loop(),

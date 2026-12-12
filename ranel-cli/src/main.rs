@@ -894,7 +894,7 @@ fn main() -> ExitCode {
                 workspace_root,
                 "ranel-guest-gui",
                 "x86_64-unknown-linux-musl",
-                false,
+                true,
                 opts.verbose,
             ) {
                 return code;
@@ -902,7 +902,7 @@ fn main() -> ExitCode {
             workspace_root
                 .join("target")
                 .join("x86_64-unknown-linux-musl")
-                .join("debug")
+                .join("release")
                 .join("ranel-guest-gui")
         }
         Mode::WinGuiDemo => {
@@ -910,7 +910,7 @@ fn main() -> ExitCode {
                 workspace_root,
                 "ranel-guest-win-gui",
                 "x86_64-pc-windows-msvc",
-                false,
+                true,
                 opts.verbose,
             ) {
                 return code;
@@ -918,7 +918,7 @@ fn main() -> ExitCode {
             workspace_root
                 .join("target")
                 .join("x86_64-pc-windows-msvc")
-                .join("debug")
+                .join("release")
                 .join("ranel-guest-win-gui.exe")
         }
         Mode::WinDllDemo => {
