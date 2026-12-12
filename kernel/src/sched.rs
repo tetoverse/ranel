@@ -418,6 +418,14 @@ pub fn should_preempt() -> bool {
 
 fn schedule_inner(block_state: Option<TaskState>) {
     interrupts::without_interrupts(|| {
+        if let Some(bs) = block_state {
+            let mut st = SCHED.lock();
+            if !st.initialized {
+                return;
+            }
+            let cur_idx = st.current_idx;
+            st.tasks[cur_idx].state = bs;
+        }
         loop {
             let switch_plan = {
                 let mut st = SCHED.lock();
@@ -427,9 +435,6 @@ fn schedule_inner(block_state: Option<TaskState>) {
                 let cur_idx = st.current_idx;
                 st.tasks[cur_idx].fs_base = read_msr(0xC000_0100);
                 st.tasks[cur_idx].gs_base = read_msr(0xC000_0101);
-                if let Some(bs) = block_state {
-                    st.tasks[cur_idx].state = bs;
-                }
 
                 let len = st.tasks.len();
                 let mut next_idx = None;
