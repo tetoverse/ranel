@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["kernel", "ranel-cli", "guests/hello", "guests/fault", "guests/loop", "guests/oom", "guests/std-app", "guests/phase5-test", "guests/phase6-test", "guests/win-hello", "guests/phase8-sec", "guests/wasm-runner", "guests/win-std", "guests/win-behav-sim", "guests/gui-demo", "guests/win-gui-demo", "guests/win-dll-helper", "guests/win-dll-app", "guests/win32-wow64"]
+members = ["kernel", "ranel-cli", "guests/hello", "guests/fault", "guests/loop", "guests/oom", "guests/std-app", "guests/phase5-test", "guests/phase6-test", "guests/win-hello", "guests/phase8-sec", "guests/wasm-runner", "guests/win-std", "guests/win-behav-sim", "guests/gui-demo", "guests/win-gui-demo", "guests/win-dll-helper", "guests/win-dll-app", "guests/win32-wow64", "guests/phase13-linux", "guests/phase13-win"]
 default-members = ["ranel-cli"]
 
 [profile.dev]
