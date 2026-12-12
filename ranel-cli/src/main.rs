@@ -1115,9 +1115,10 @@ fn main() -> ExitCode {
         );
     }
 
+    let accel_arg = qemu_accel_arg(&accel_name);
     let mut qemu_args = vec![
         String::from("-accel"),
-        accel_name,
+        accel_arg,
         String::from("-cpu"),
         cpu_model,
         String::from("-smp"),
@@ -1503,9 +1504,18 @@ fn ensure_base_bios_image(workspace_root: &Path, kernel_path: &Path, verbose: bo
     base_img
 }
 
+fn qemu_accel_arg(accel: &str) -> String {
+    if accel == "whpx" {
+        String::from("whpx,kernel-irqchip=off")
+    } else {
+        accel.to_string()
+    }
+}
+
 fn test_hw_accel(qemu: &Path, accel: &str) -> bool {
+    let accel_arg = qemu_accel_arg(accel);
     let mut child = match Command::new(qemu)
-        .args(["-accel", accel, "-M", "pc", "-m", "32M", "-display", "none", "-S"])
+        .args(["-accel", &accel_arg, "-M", "pc", "-m", "32M", "-display", "none", "-S"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -1622,10 +1632,11 @@ fn create_prewarm_snapshot(workspace_root: &Path, qemu: &Path, opts: &CliOptions
         probe_and_select_accel(workspace_root, qemu, opts.accel, opts.verbose);
     let vm_ram_mib = ((opts.ram_limit_bytes / (1024 * 1024)) + 64).max(128);
 
+    let snap_accel_arg = qemu_accel_arg(&accel_name);
     let mut child = Command::new(qemu)
         .args([
             "-accel",
-            &accel_name,
+            &snap_accel_arg,
             "-cpu",
             &cpu_model,
             "-smp",
