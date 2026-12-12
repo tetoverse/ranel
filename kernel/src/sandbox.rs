@@ -32,6 +32,7 @@ const GUEST_BRK_MAX_LIMIT: u64 = 0x0000_0000_2000_0000;
 const GUEST_MMAP_BASE: u64 = 0x0000_0000_2000_0000;
 const GUEST_MMAP_LIMIT: u64 = 0x0000_0000_6000_0000;
 
+const MAP_SHARED: u64 = 0x01;
 const MAP_FIXED: u64 = 0x10;
 const MAP_ANONYMOUS: u64 = 0x20;
 const PROT_WRITE: u64 = 0x2;
@@ -353,15 +354,32 @@ struct SandboxRuntime {
     brk_current: u64,
     brk_mapped_end: u64,
     mmap_next: u64,
-    mapper: OffsetPageTable<'static>,
     frame_allocator: BootInfoFrameAllocator,
     phys_mem_offset: VirtAddr,
 }
 
+impl SandboxRuntime {
+    #[inline]
+    fn active_mapper(&self) -> OffsetPageTable<'static> {
+        unsafe { crate::memory::init(self.phys_mem_offset) }
+    }
+}
+
 static RUNTIME: Mutex<Option<SandboxRuntime>> = Mutex::new(None);
+static MAIN_ELF_BYTES: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+pub fn set_main_elf_bytes(bytes: &[u8]) {
+    let mut g = MAIN_ELF_BYTES.lock();
+    g.clear();
+    g.extend_from_slice(bytes);
+}
+
+pub fn main_elf_bytes() -> Vec<u8> {
+    MAIN_ELF_BYTES.lock().clone()
+}
 
 pub fn init_runtime(
-    mapper: OffsetPageTable<'static>,
+    _mapper: OffsetPageTable<'static>,
     frame_allocator: BootInfoFrameAllocator,
     phys_mem_offset: VirtAddr,
     ram_limit_bytes: u64,
@@ -393,7 +411,6 @@ pub fn init_runtime(
         brk_current: brk_base,
         brk_mapped_end: brk_base,
         mmap_next: GUEST_MMAP_BASE,
-        mapper,
         frame_allocator,
         phys_mem_offset,
     });
@@ -463,10 +480,10 @@ pub fn sys_brk(new_brk: u64) -> i64 {
             crate::audit::emit_and_exit("out_of_memory", 137, None, QemuExitCode::OutOfMemory);
         };
         let frame_virt = rt.phys_mem_offset + frame.start_address().as_u64();
+        let mut mapper = rt.active_mapper();
         unsafe {
             core::ptr::write_bytes(frame_virt.as_mut_ptr::<u8>(), 0, 4096);
-            if rt
-                .mapper
+            if mapper
                 .map_to_with_table_flags(
                     page,
                     frame,
@@ -569,14 +586,14 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64
         let parent_flags =
             PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
         let pages = (aligned_len / 4096) as usize;
+        let mut mapper = rt.active_mapper();
         for idx in 0..pages {
             let page_vaddr = VirtAddr::new(base + (idx as u64) * 4096);
             let page = Page::<Size4KiB>::containing_address(page_vaddr);
             let phys = fb.phys_addr + offset + (idx as u64) * 4096;
             let frame = PhysFrame::containing_address(PhysAddr::new(phys));
             unsafe {
-                if rt
-                    .mapper
+                if mapper
                     .map_to_with_table_flags(page, frame, fb_flags, parent_flags, &mut rt.frame_allocator)
                     .is_err()
                 {
@@ -642,12 +659,16 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64
 
     let start_page = Page::<Size4KiB>::containing_address(VirtAddr::new(base));
     let end_page = Page::<Size4KiB>::containing_address(VirtAddr::new(base + aligned_len - 1));
-    let leaf_flags = flags_from_prot(prot);
+    let mut leaf_flags = flags_from_prot(prot);
+    if (flags & MAP_SHARED) != 0 {
+        leaf_flags |= crate::memory::SHARED_FLAG;
+    }
     let parent_flags =
         PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
 
+    let mut mapper = rt.active_mapper();
     for (page_idx, page) in Page::range_inclusive(start_page, end_page).enumerate() {
-        let frame_phys = match rt.mapper.translate(page.start_address()) {
+        let frame_phys = match mapper.translate(page.start_address()) {
             TranslateResult::NotMapped => {
                 let next_total = rt.guest_mapped_bytes.saturating_add(4096);
                 if next_total > rt.ram_limit_bytes {
@@ -679,8 +700,7 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64
                 let frame_virt = rt.phys_mem_offset + frame.start_address().as_u64();
                 unsafe {
                     core::ptr::write_bytes(frame_virt.as_mut_ptr::<u8>(), 0, 4096);
-                    if rt
-                        .mapper
+                    if mapper
                         .map_to_with_table_flags(
                             page,
                             frame,
@@ -705,7 +725,7 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64
                 let frame_virt = rt.phys_mem_offset + existing_frame.start_address().as_u64();
                 unsafe {
                     core::ptr::write_bytes(frame_virt.as_mut_ptr::<u8>(), 0, 4096);
-                    let _ = rt.mapper.update_flags(page, leaf_flags);
+                    let _ = mapper.update_flags(page, leaf_flags);
                 }
                 x86_64::instructions::tlb::flush(page.start_address());
                 existing_frame.start_address().as_u64()
@@ -747,10 +767,11 @@ pub fn sys_munmap(addr: u64, len: u64) -> i64 {
         return EINVAL;
     };
 
+    let mut mapper = rt.active_mapper();
     let start_page = Page::<Size4KiB>::containing_address(VirtAddr::new(addr));
     let end_page = Page::<Size4KiB>::containing_address(VirtAddr::new(end - 1));
     for page in Page::range_inclusive(start_page, end_page) {
-        if let Ok((_frame, flush)) = rt.mapper.unmap(page) {
+        if let Ok((_frame, flush)) = mapper.unmap(page) {
             flush.flush();
             rt.guest_mapped_bytes = rt.guest_mapped_bytes.saturating_sub(4096);
         }
@@ -780,19 +801,77 @@ pub fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
         return EINVAL;
     };
 
+    let mut mapper = rt.active_mapper();
     let flags = flags_from_prot(prot);
     let start_page = Page::<Size4KiB>::containing_address(VirtAddr::new(addr));
     let end_page = Page::<Size4KiB>::containing_address(VirtAddr::new(end - 1));
     for page in Page::range_inclusive(start_page, end_page) {
-        if let TranslateResult::Mapped { .. } = rt.mapper.translate(page.start_address()) {
+        if let TranslateResult::Mapped { .. } = mapper.translate(page.start_address()) {
             unsafe {
-                if let Ok(flush) = rt.mapper.update_flags(page, flags) {
+                if let Ok(flush) = mapper.update_flags(page, flags) {
                     flush.flush();
                 }
             }
         }
     }
     0
+}
+
+pub fn try_handle_cow_fault(fault_addr: u64) -> bool {
+    let mut guard = RUNTIME.lock();
+    let Some(rt) = guard.as_mut() else {
+        return false;
+    };
+    crate::memory::handle_cow_page_fault(fault_addr, &mut rt.frame_allocator, rt.phys_mem_offset)
+}
+
+pub fn clone_current_address_space() -> Result<u64, &'static str> {
+    let mut guard = RUNTIME.lock();
+    let rt = guard.as_mut().ok_or("sandbox runtime not initialized")?;
+    let src_cr3 = crate::sched::current_cr3();
+    crate::memory::clone_user_address_space(src_cr3, &mut rt.frame_allocator, rt.phys_mem_offset)
+}
+
+pub fn exec_in_new_address_space(
+    elf_bytes: &[u8],
+    argv: &[String],
+    envp: &[String],
+) -> Result<(u64, u64, u64), &'static str> {
+    let mut guard = RUNTIME.lock();
+    let rt = guard.as_mut().ok_or("sandbox runtime not initialized")?;
+    let src_cr3 = crate::sched::current_cr3();
+    let new_cr3 = crate::memory::new_empty_user_address_space(
+        src_cr3,
+        &mut rt.frame_allocator,
+        rt.phys_mem_offset,
+    )?;
+    crate::sched::set_current_cr3(new_cr3);
+    let mut mapper = rt.active_mapper();
+    let loaded = crate::elf::load_elf(
+        elf_bytes,
+        &mut mapper,
+        &mut rt.frame_allocator,
+        rt.phys_mem_offset,
+        rt.ram_limit_bytes,
+    )?;
+    let user_rsp = crate::usermode::prepare_user_stack(
+        &mut mapper,
+        &mut rt.frame_allocator,
+        rt.phys_mem_offset,
+        &loaded,
+        argv,
+        envp,
+        DETERMINISTIC.load(Ordering::Relaxed),
+    )?;
+    let aligned_end = (loaded.max_vaddr.saturating_add(4095)) & !4095;
+    rt.brk_base = if aligned_end >= GUEST_BRK_MAX_LIMIT {
+        GUEST_BRK_MIN_BASE
+    } else {
+        GUEST_BRK_MIN_BASE.max(aligned_end)
+    };
+    rt.brk_current = rt.brk_base;
+    rt.brk_mapped_end = rt.brk_base;
+    Ok((new_cr3, loaded.entry_point, user_rsp))
 }
 
 pub fn load_dll_into_runtime(
@@ -803,11 +882,12 @@ pub fn load_dll_into_runtime(
     let mut guard = RUNTIME.lock();
     let rt = guard.as_mut().ok_or("sandbox runtime not initialized")?;
     let remaining = rt.ram_limit_bytes.saturating_sub(rt.guest_mapped_bytes);
+    let mut mapper = rt.active_mapper();
     let (base, entry, pages) = crate::pe::load_dll_runtime(
         dll_name,
         bytes,
         is_32bit,
-        &mut rt.mapper,
+        &mut mapper,
         &mut rt.frame_allocator,
         rt.phys_mem_offset,
         remaining,

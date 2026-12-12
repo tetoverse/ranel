@@ -294,6 +294,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                         )
                     }
                 } else {
+                    sandbox::set_main_elf_bytes(cfg.elf_bytes);
                     let loaded = elf::load_elf(
                         cfg.elf_bytes,
                         &mut mapper,

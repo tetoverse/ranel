@@ -117,6 +117,11 @@ extern "x86-interrupt" fn page_fault_handler(
     error_code: PageFaultErrorCode,
 ) {
     let fault_addr = Cr2::read_raw();
+    if error_code.contains(PageFaultErrorCode::CAUSED_BY_WRITE | PageFaultErrorCode::PROTECTION_VIOLATION)
+        && crate::sandbox::try_handle_cow_fault(fault_addr)
+    {
+        return;
+    }
     if stack_frame.code_segment.rpl() == PrivilegeLevel::Ring0 {
         if let Some(resume_rip) =
             crate::usercopy::fixup_rip(stack_frame.instruction_pointer.as_u64())

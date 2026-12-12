@@ -6,7 +6,6 @@ use x86_64::registers::rflags::RFlags;
 use x86_64::VirtAddr;
 
 use crate::gdt;
-use crate::qemu::QemuExitCode;
 use crate::serial_println;
 use crate::usercopy::{copy_from_user, copy_to_user, read_user_cstr, read_user_val, write_user_val};
 
@@ -36,11 +35,18 @@ const SYS_READV: u64 = 19;
 const SYS_WRITEV: u64 = 20;
 const SYS_ACCESS: u64 = 21;
 const SYS_PIPE: u64 = 22;
+const SYS_SCHED_YIELD: u64 = 24;
 const SYS_DUP: u64 = 32;
 const SYS_DUP2: u64 = 33;
+const SYS_NANOSLEEP: u64 = 35;
 const SYS_GETPID: u64 = 39;
 const SYS_SENDFILE: u64 = 40;
+const SYS_CLONE: u64 = 56;
+const SYS_FORK: u64 = 57;
+const SYS_VFORK: u64 = 58;
+const SYS_EXECVE: u64 = 59;
 const SYS_EXIT: u64 = 60;
+const SYS_WAIT4: u64 = 61;
 const SYS_KILL: u64 = 62;
 const SYS_UNAME: u64 = 63;
 const SYS_FCNTL: u64 = 72;
@@ -60,8 +66,10 @@ const SYS_GETUID: u64 = 102;
 const SYS_GETGID: u64 = 104;
 const SYS_GETEUID: u64 = 107;
 const SYS_GETEGID: u64 = 108;
+const SYS_SETPGID: u64 = 109;
 const SYS_GETPPID: u64 = 110;
 const SYS_GETPGRP: u64 = 111;
+const SYS_SETSID: u64 = 112;
 const SYS_GETPGID: u64 = 121;
 const SYS_GETSID: u64 = 124;
 const SYS_SIGALTSTACK: u64 = 131;
@@ -70,14 +78,17 @@ const SYS_FSTATFS: u64 = 138;
 const SYS_ARCH_PRCTL: u64 = 158;
 const SYS_GETTID: u64 = 186;
 const SYS_TIME: u64 = 201;
+const SYS_FUTEX: u64 = 202;
 const SYS_SCHED_GETAFFINITY: u64 = 204;
 const SYS_GETDENTS64: u64 = 217;
 const SYS_SET_TID_ADDRESS: u64 = 218;
 const SYS_CLOCK_GETTIME: u64 = 228;
+const SYS_CLOCK_NANOSLEEP: u64 = 230;
 const SYS_EXIT_GROUP: u64 = 231;
 const SYS_EPOLL_WAIT: u64 = 232;
 const SYS_EPOLL_CTL: u64 = 233;
 const SYS_TGKILL: u64 = 234;
+const SYS_WAITID: u64 = 247;
 const SYS_OPENAT: u64 = 257;
 const SYS_MKDIRAT: u64 = 258;
 const SYS_NEWFSTATAT: u64 = 262;
@@ -86,6 +97,8 @@ const SYS_RENAMEAT: u64 = 264;
 const SYS_READLINKAT: u64 = 267;
 const SYS_FACCESSAT: u64 = 269;
 const SYS_PPOLL: u64 = 271;
+const SYS_SET_ROBUST_LIST: u64 = 273;
+const SYS_GET_ROBUST_LIST: u64 = 274;
 const SYS_EPOLL_PWAIT: u64 = 281;
 const SYS_EVENTFD: u64 = 284;
 const SYS_EVENTFD2: u64 = 290;
@@ -95,7 +108,9 @@ const SYS_PIPE2: u64 = 293;
 const SYS_PRLIMIT64: u64 = 302;
 const SYS_RENAMEAT2: u64 = 316;
 const SYS_GETRANDOM: u64 = 318;
+const SYS_EXECVEAT: u64 = 322;
 const SYS_STATX: u64 = 332;
+const SYS_CLONE3: u64 = 435;
 
 const ARCH_SET_FS: u64 = 0x1002;
 const ARCH_GET_FS: u64 = 0x1003;
@@ -689,8 +704,58 @@ fn write_from_user<F: FnOnce(&[u8]) -> i64>(user_ptr: u64, len: usize, writer: F
         SYS_DUP => crate::vfs::dup(arg1),
         SYS_DUP2 => crate::vfs::dup2(arg1, arg2, false),
         SYS_DUP3 => crate::vfs::dup2(arg1, arg2, true),
-        SYS_GETPID | SYS_GETTID | SYS_SET_TID_ADDRESS | SYS_GETPPID | SYS_GETPGRP
-        | SYS_GETPGID | SYS_GETSID => 1,
+        SYS_GETPID => crate::sched::current_pid() as i64,
+        SYS_GETTID => crate::sched::current_tid() as i64,
+        SYS_GETPPID => crate::sched::current_ppid() as i64,
+        SYS_GETPGRP => crate::sched::current_pgid() as i64,
+        SYS_GETPGID => crate::sched::get_pgid(arg1),
+        SYS_SETPGID => crate::sched::set_pgid(arg1, arg2),
+        SYS_SETSID => crate::sched::setsid(),
+        SYS_GETSID => crate::sched::getsid(arg1),
+        SYS_SET_TID_ADDRESS => {
+            crate::sched::set_clear_child_tid(arg1);
+            crate::sched::current_tid() as i64
+        }
+        SYS_SCHED_YIELD => {
+            crate::sched::yield_now();
+            0
+        }
+        SYS_NANOSLEEP => handle_nanosleep(arg1),
+        SYS_CLOCK_NANOSLEEP => handle_nanosleep(arg3),
+        SYS_FUTEX => handle_futex(arg1, arg2, arg3, arg4, arg5, arg6),
+        SYS_SET_ROBUST_LIST | SYS_GET_ROBUST_LIST => 0,
+        SYS_CLONE => handle_clone(frame, arg1, arg2, arg3, arg4, arg5),
+        SYS_FORK | SYS_VFORK => handle_clone(frame, 0, 0, 0, 0, 0),
+        SYS_CLONE3 => handle_clone3(frame, arg1, arg2),
+        SYS_WAIT4 => handle_wait4(arg1 as i64, arg2, arg3),
+        SYS_WAITID => {
+            let pid_target = if arg1 == 0 { -1 } else { arg2 as i64 };
+            match crate::sched::wait4(pid_target, (arg4 & 1) != 0) {
+                Ok(Some((pid, code))) => {
+                    if arg3 != 0 {
+                        let _ = write_user_val(arg3 + 16, &(pid as i32));
+                        let _ = write_user_val(arg3 + 20, &code);
+                    }
+                    0
+                }
+                Ok(None) => 0,
+                Err(e) => e,
+            }
+        }
+        SYS_EXECVE => {
+            let r = handle_execve(frame, arg1, arg2, arg3);
+            if r == 0 {
+                return;
+            }
+            r
+        }
+        SYS_EXECVEAT => {
+            let r = handle_execve(frame, arg2, arg3, arg4);
+            if r == 0 {
+                return;
+            }
+            r
+        }
         SYS_SENDFILE => handle_sendfile(arg1, arg2, arg3, arg4),
         SYS_UNAME => {
             let mut buf = [0u8; 390];
@@ -785,10 +850,7 @@ fn write_from_user<F: FnOnce(&[u8]) -> i64>(user_ptr: u64, len: usize, writer: F
                 if arg2 >= USER_ADDR_MAX {
                     EINVAL
                 } else {
-                    unsafe {
-                        let mut fs_base = Msr::new(0xC000_0100);
-                        fs_base.write(arg2);
-                    }
+                    crate::sched::set_current_fs_base(arg2);
                     0
                 }
             }
@@ -929,25 +991,8 @@ fn write_from_user<F: FnOnce(&[u8]) -> i64>(user_ptr: u64, len: usize, writer: F
             }
         }
         SYS_STATX => ENOSYS,
-        SYS_EXIT | SYS_EXIT_GROUP => {
-            crate::vfs::emit_exports();
-            serial_println!(
-                "[ranel] guest exited with status {} (elapsed {} ms, ram {} KiB)",
-                arg1,
-                crate::timer::elapsed_ms(),
-                crate::sandbox::guest_used_kib()
-            );
-            if arg1 == 0 {
-                crate::audit::emit_and_exit("ok", 0, None, QemuExitCode::Success);
-            } else {
-                crate::audit::emit_and_exit(
-                    "guest_error",
-                    arg1 as u32,
-                    None,
-                    QemuExitCode::GuestFailed,
-                );
-            }
-        }
+        SYS_EXIT => crate::sched::exit_current_thread(arg1 as i32),
+        SYS_EXIT_GROUP => crate::sched::exit_process_group(arg1 as i32),
         _ => {
             crate::audit::record_blocked();
             serial_println!("[ranel] blocked unsupported syscall {}", num);
@@ -956,4 +1001,310 @@ fn write_from_user<F: FnOnce(&[u8]) -> i64>(user_ptr: u64, len: usize, writer: F
     };
 
     frame.rax = ret as u64;
+}
+
+fn handle_nanosleep(req_ptr: u64) -> i64 {
+    if req_ptr == 0 {
+        crate::sched::yield_now();
+        return 0;
+    }
+    let Ok(ts) = read_user_val::<TimeSpec>(req_ptr) else {
+        return -14; // EFAULT
+    };
+    if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
+        return EINVAL;
+    }
+    let ms = (ts.tv_sec as u64)
+        .saturating_mul(1000)
+        .saturating_add((ts.tv_nsec as u64).div_ceil(1_000_000));
+    if ms == 0 {
+        crate::sched::yield_now();
+    } else {
+        crate::sched::sleep_ticks(ms);
+    }
+    0
+}
+
+fn handle_futex(uaddr: u64, op: u64, val: u64, timeout_ptr: u64, uaddr2: u64, val3: u64) -> i64 {
+    const FUTEX_WAIT: u64 = 0;
+    const FUTEX_WAKE: u64 = 1;
+    const FUTEX_REQUEUE: u64 = 3;
+    const FUTEX_CMP_REQUEUE: u64 = 4;
+    const FUTEX_WAIT_BITSET: u64 = 9;
+    const FUTEX_WAKE_BITSET: u64 = 10;
+    const EAGAIN_FUTEX: i64 = -11;
+    const ETIMEDOUT: i64 = -110;
+
+    let cmd = op & 0x7F;
+    match cmd {
+        FUTEX_WAIT | FUTEX_WAIT_BITSET => {
+            let Ok(cur) = read_user_val::<u32>(uaddr) else {
+                return -14;
+            };
+            if cur != val as u32 {
+                return EAGAIN_FUTEX;
+            }
+            let bitset = if cmd == FUTEX_WAIT_BITSET && val3 != 0 {
+                val3 as u32
+            } else {
+                0xFFFF_FFFF
+            };
+            let timeout_ticks = if timeout_ptr != 0 {
+                if let Ok(ts) = read_user_val::<TimeSpec>(timeout_ptr) {
+                    if ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+                        Some(
+                            (ts.tv_sec as u64)
+                                .saturating_mul(1000)
+                                .saturating_add((ts.tv_nsec as u64).div_ceil(1_000_000))
+                                .max(1),
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if crate::sched::block_futex(uaddr, bitset, timeout_ticks) {
+                0
+            } else {
+                ETIMEDOUT
+            }
+        }
+        FUTEX_WAKE | FUTEX_WAKE_BITSET => {
+            let bitset = if cmd == FUTEX_WAKE_BITSET && val3 != 0 {
+                val3 as u32
+            } else {
+                0xFFFF_FFFF
+            };
+            crate::sched::wake_futex(uaddr, (val as usize).max(1), bitset) as i64
+        }
+        FUTEX_REQUEUE | FUTEX_CMP_REQUEUE => {
+            if cmd == FUTEX_CMP_REQUEUE {
+                let Ok(cur) = read_user_val::<u32>(uaddr) else {
+                    return -14;
+                };
+                if cur != val3 as u32 {
+                    return EAGAIN_FUTEX;
+                }
+            }
+            crate::sched::requeue_futex(uaddr, val as usize, uaddr2, timeout_ptr as usize) as i64
+        }
+        _ => 0,
+    }
+}
+
+fn handle_clone(
+    frame: &SyscallFrame,
+    flags: u64,
+    newsp: u64,
+    ptid: u64,
+    ctid: u64,
+    newtls: u64,
+) -> i64 {
+    const CLONE_VM: u64 = 0x0000_0100;
+    const CLONE_THREAD: u64 = 0x0001_0000;
+    const CLONE_SETTLS: u64 = 0x0008_0000;
+    const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+    const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+    const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+
+    let same_vm = (flags & CLONE_VM) != 0;
+    let same_process = (flags & CLONE_THREAD) != 0 || same_vm;
+
+    let cr3_phys = if same_vm {
+        crate::sched::current_cr3()
+    } else {
+        match crate::sandbox::clone_current_address_space() {
+            Ok(c) => c,
+            Err(_) => return -12, // ENOMEM
+        }
+    };
+
+    let (ucode, udata) = gdt::user_selectors();
+    let child_rsp = if newsp != 0 { newsp } else { frame.rsp };
+    let irq_frame = crate::sched::IrqFrame {
+        r15: frame.r15,
+        r14: frame.r14,
+        r13: frame.r13,
+        r12: frame.r12,
+        r11: frame.r11,
+        r10: frame.r10,
+        r9: frame.r9,
+        r8: frame.r8,
+        rbp: frame.rbp,
+        rbx: frame.rbx,
+        rdi: frame.rdi,
+        rsi: frame.rsi,
+        rdx: frame.rdx,
+        rcx: frame.rcx,
+        rax: 0, // child returns 0
+        rip: frame.rcx,
+        cs: (ucode.0 | 3) as u64,
+        rflags: (frame.r11 | 0x202) & !0x100,
+        rsp: child_rsp,
+        ss: (udata.0 | 3) as u64,
+    };
+
+    let fs_base = if (flags & CLONE_SETTLS) != 0 {
+        newtls
+    } else {
+        unsafe { Msr::new(0xC000_0100).read() }
+    };
+    let gs_base = unsafe { Msr::new(0xC000_0101).read() };
+    let clear_tid = if (flags & CLONE_CHILD_CLEARTID) != 0 {
+        ctid
+    } else {
+        0
+    };
+
+    let (tid, pid) =
+        crate::sched::spawn_user_task(same_process, cr3_phys, fs_base, gs_base, clear_tid, irq_frame);
+
+    if (flags & CLONE_PARENT_SETTID) != 0 && ptid != 0 {
+        let _ = write_user_val(ptid, &(tid as u32));
+    }
+    if (flags & CLONE_CHILD_SETTID) != 0 && ctid != 0 && same_vm {
+        let _ = write_user_val(ctid, &(tid as u32));
+    }
+
+    if same_process {
+        tid as i64
+    } else {
+        pid as i64
+    }
+}
+
+fn handle_clone3(frame: &SyscallFrame, args_ptr: u64, size: u64) -> i64 {
+    if args_ptr == 0 || size < 64 {
+        return EINVAL;
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CloneArgs {
+        flags: u64,
+        pidfd: u64,
+        child_tid: u64,
+        parent_tid: u64,
+        exit_signal: u64,
+        stack: u64,
+        stack_size: u64,
+        tls: u64,
+    }
+    let Ok(ca) = read_user_val::<CloneArgs>(args_ptr) else {
+        return -14;
+    };
+    let newsp = if ca.stack != 0 {
+        ca.stack.saturating_add(ca.stack_size)
+    } else {
+        0
+    };
+    handle_clone(frame, ca.flags, newsp, ca.parent_tid, ca.child_tid, ca.tls)
+}
+
+fn handle_wait4(target_pid: i64, status_ptr: u64, options: u64) -> i64 {
+    let nohang = (options & 1) != 0;
+    match crate::sched::wait4(target_pid, nohang) {
+        Ok(Some((pid, code))) => {
+            if status_ptr != 0 {
+                let wstatus = (code & 0xFF) << 8;
+                let _ = write_user_val(status_ptr, &wstatus);
+            }
+            pid as i64
+        }
+        Ok(None) => 0,
+        Err(e) => e,
+    }
+}
+
+fn read_user_cstr_array(ptr: u64) -> alloc::vec::Vec<alloc::string::String> {
+    let mut out = alloc::vec::Vec::new();
+    if ptr == 0 {
+        return out;
+    }
+    for i in 0..64u64 {
+        let Ok(item_ptr) = read_user_val::<u64>(ptr + i * 8) else {
+            break;
+        };
+        if item_ptr == 0 {
+            break;
+        }
+        if let Ok(s) = read_user_cstr(item_ptr, 512) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+fn handle_execve(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> i64 {
+    let Ok(raw_path) = read_user_cstr(path_ptr, 512) else {
+        return -14;
+    };
+    let mut argv = read_user_cstr_array(argv_ptr);
+    let envp = read_user_cstr_array(envp_ptr);
+
+    let mut file_bytes = if raw_path == "/proc/self/exe" {
+        crate::sandbox::main_elf_bytes()
+    } else {
+        let cand = alloc::vec![raw_path.clone()];
+        if let Some((_p, data)) = crate::vfs::read_file_bytes_ci(&cand) {
+            data
+        } else if raw_path.starts_with("/bin/") || raw_path.starts_with("/usr/bin/") {
+            // BusyBox / self-applet exec fallback
+            crate::sandbox::main_elf_bytes()
+        } else {
+            return -2; // ENOENT
+        }
+    };
+
+    // #! Shebang resolution
+    if file_bytes.starts_with(b"#!") {
+        if let Some(nl) = file_bytes.iter().position(|&b| b == b'\n') {
+            if let Ok(line) = core::str::from_utf8(&file_bytes[2..nl]) {
+                let trimmed = line.trim();
+                let mut parts = trimmed.splitn(2, |c: char| c.is_ascii_whitespace());
+                if let Some(interp) = parts.next() {
+                    let mut new_argv = alloc::vec![alloc::string::String::from(interp)];
+                    if let Some(opt_arg) = parts.next() {
+                        let oa = opt_arg.trim();
+                        if !oa.is_empty() {
+                            new_argv.push(alloc::string::String::from(oa));
+                        }
+                    }
+                    new_argv.push(raw_path.clone());
+                    if argv.len() > 1 {
+                        new_argv.extend_from_slice(&argv[1..]);
+                    }
+                    argv = new_argv;
+                    let cand = alloc::vec![alloc::string::String::from(interp)];
+                    if let Some((_p, idata)) = crate::vfs::read_file_bytes_ci(&cand) {
+                        file_bytes = idata;
+                    } else {
+                        file_bytes = crate::sandbox::main_elf_bytes();
+                    }
+                }
+            }
+        }
+    }
+
+    if file_bytes.is_empty() || !file_bytes.starts_with(b"\x7fELF") {
+        return -8; // ENOEXEC
+    }
+
+    let Ok((_new_cr3, new_entry, new_rsp)) =
+        crate::sandbox::exec_in_new_address_space(&file_bytes, &argv, &envp)
+    else {
+        return -8;
+    };
+
+    frame.rcx = new_entry;
+    frame.rsp = new_rsp;
+    frame.r11 = 0x202;
+    frame.rax = 0;
+    frame.rdi = 0;
+    frame.rsi = 0;
+    frame.rdx = 0;
+    0
 }
