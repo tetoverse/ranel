@@ -1,0 +1,8 @@
+[package]
+name = "ranel-guest-win-dll-helper"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "ranel_guest_dll_helper"
+crate-type = ["cdylib"]
